@@ -1,6 +1,7 @@
 """Synthetic show, portrait and frame fixtures for both rendering paths."""
 import json
 from pathlib import Path
+from types import SimpleNamespace
 from tempfile import TemporaryDirectory
 import unittest
 
@@ -13,7 +14,7 @@ from podcast_video_kit.mouth import (MAX_RING_RESIDUAL, MAX_RING_TONE, FrameFit,
                                      _frame_regions, _tone_match, read_portrait)
 from podcast_video_kit.problems import Problems
 from podcast_video_kit.render import Renderer
-from podcast_video_kit.shot_render import ShotRenderer
+from podcast_video_kit.shot_render import ShotRenderer, _cover_mouth_box, _source_sample
 from podcast_video_kit.shots import states
 
 
@@ -334,6 +335,11 @@ class MouthFrameTests(unittest.TestCase):
             with self.subTest(mouth_top=row):
                 motion = {'A': [.5, (row+12.5)/120, .2], 'B': self.point}
                 self.assertEqual(problems(dict(cfg, mouth_motion=motion)), expected)
+        # A face centre exactly on the crop edge is inside it; the edge is not an exact float.
+        Image.new('RGB', (848, 636), '#d0a080').save(args.portrait_a)
+        edge = dict(cfg, mouth_motion={'B': self.point},
+                    hosts={'face': {'A': [.5, .125, .08], 'B': [.5, .5, .25]}})
+        self.assertEqual(problems(edge), [])
 
     def test_fit_must_reach_visible_pixels_and_names_the_voice(self):
         portrait = Image.new('RGBA', (240, 160))
@@ -387,6 +393,20 @@ class MouthFrameTests(unittest.TestCase):
             self.assertIn(self.color('A', i), seen)
         # The rejected pose is there too, with its colour cast removed.
         self.assertTrue(any(max(abs(a-b) for a, b in zip(color, self.color('A', 2))) <= 1 for color in seen))
+
+    def test_studio_sample_keeps_a_thin_patch_visible(self):
+        pose = Image.new('RGBA', (1200, 600), (200, 150, 120, 255))
+        self.assertEqual(_source_sample(pose, (300, 300, 900, 301)).size, (240, 1))
+        self.assertEqual(_source_sample(pose, (300, 100, 301, 500)).size, (1, 240))
+        self.assertEqual(_source_sample(pose, (300, 100, 500, 200)).size, (200, 100))
+        # The full-frame row shrinks a large portrait too. A one-row patch must not round away there.
+        large = Image.new('RGBA', (2400, 1200))
+        bounds = (0, 0, 2400, 1200)
+        for row in range(600, 606):
+            with self.subTest(row=row):
+                l, t, r, b = _cover_mouth_box(large, bounds, SimpleNamespace(box=(900, row, 1500, row+1)))
+                self.assertEqual((r-l, b-t), (360, 1))
+        self.assertIsNone(_cover_mouth_box(large, bounds, SimpleNamespace(box=(0, 600, 100, 640))))
 
     def test_shot_selection_in_both_views(self):
         args, cfg = self.load()

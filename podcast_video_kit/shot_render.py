@@ -42,15 +42,16 @@ def _view_problems(speaker, image, bounds, face, mouth):
                         f'Portrait {speaker}: {image.width} x {image.height} is not landscape. '
                         'The full-frame hosts view fills 16:9 and crops the rest', voice=speaker)]
     left, top, right, bottom = visible_box(image.size)
+    # The cover fit crops at these fractional source coordinates without rounding them.
+    # The allowance only absorbs floating-point error in computing them.
+    eps = 1e-6
     issues = []
     x, y = face[0]*image.width, face[1]*image.height
-    if not (left <= x <= right and top <= y <= bottom):
+    if not (left-eps <= x <= right+eps and top-eps <= y <= bottom+eps):
         issues.append(problem('host_outside_view', f'Portrait {speaker}: the face circle centre is outside '
                               'the centred 16:9 area shown in the full-frame hosts view', voice=speaker, part='face'))
     if mouth is not None:
         l, t, r, b = (mouth.box[0]+bounds[0], mouth.box[1]+bounds[1], mouth.box[2]+bounds[0], mouth.box[3]+bounds[1])
-        # The cover fit crops at these fractional source coordinates without rounding them.
-        eps = 1e-6
         if l < left-eps or t < top-eps or r > right+eps or b > bottom+eps:
             issues.append(problem('host_outside_view', f'Portrait {speaker}: the mouth area is outside '
                                   'the centred 16:9 area shown in the full-frame hosts view',
@@ -67,6 +68,11 @@ def _cover_mouth_box(image, bounds, mouth):
     l, t, r, b = mouth.box
     left, right = max(0, round(l*scale+dx)), min(w, round(r*scale+dx))
     top, bottom = max(0, round(t*scale+dy)), min(h, round(b*scale+dy))
+    # A thin patch inside the frame keeps one pixel instead of rounding away.
+    if left == right and 0 <= l*scale+dx < w:
+        left, right = min(left, w-1), min(left, w-1)+1
+    if top == bottom and 0 <= t*scale+dy < h:
+        top, bottom = min(top, h-1), min(top, h-1)+1
     if left < right and top < bottom:
         return left, top, right, bottom
     return None
@@ -80,8 +86,10 @@ def _source_sample(pose, box):
     crop = pose.crop(box)
     sample = Image.new('RGB', crop.size, layout.MUTED)
     sample.paste(crop, mask=crop.getchannel('A'))
-    if max(sample.size) > SAMPLE_MAX:
-        sample = ImageOps.contain(sample, (SAMPLE_MAX, SAMPLE_MAX), Image.Resampling.LANCZOS)
+    if (longest := max(sample.size)) > SAMPLE_MAX:
+        # Keep a thin patch at least one pixel across instead of rounding it away.
+        size = tuple(max(1, round(side*SAMPLE_MAX/longest)) for side in sample.size)
+        sample = sample.resize(size, Image.Resampling.LANCZOS)
     return sample
 
 
