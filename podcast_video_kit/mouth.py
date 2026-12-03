@@ -182,7 +182,7 @@ def _signature(src):
     return src.size, src.mode, src.getexif().get(274, 1)
 
 
-def _frame_regions(image, point, fit=FrameFit()):
+def _frame_regions(image, point, fit=FrameFit()):  # noqa: B008 - FrameFit is frozen with immutable fields.
     x, y, width = point
     cx, cy, w = x * image.width, y * image.height, width * image.width
     cy += fit.center_y * w

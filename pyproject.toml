@@ -14,3 +14,13 @@ podcast-video-kit = "podcast_video_kit.__main__:main"
 
 [tool.setuptools.packages.find]
 include = ["podcast_video_kit"]
+
+[dependency-groups]
+dev = ["ruff>=0.16,<0.17", "build", "twine"]
+
+[tool.ruff]
+extend-exclude = ["reference"]
+
+[tool.ruff.lint]
+select = ["E9", "F", "B"]
+ignore = ["B905"]
