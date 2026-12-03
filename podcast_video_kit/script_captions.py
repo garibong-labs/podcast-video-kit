@@ -46,7 +46,8 @@ def sentence_ranges(text):
 
 def _interpolate(words, sentence, left, right):
     """Evenly divide the gap between timed neighbours, pinning open ends to the only neighbour."""
-    records = []
+    aligned = [w.start is not None for w in words]
+    changed = set()
     i = 0
     while i < len(words):
         if words[i].start is not None:
@@ -70,11 +71,12 @@ def _interpolate(words, sentence, left, right):
             word = words[k]
             word.start = start + (end-start)*(k-lo)/(hi-lo)
             word.end = end if k+1 == hi else start + (end-start)*(k-lo+1)/(hi-lo)
-            records.append(dict(turn=sentence['turn'], sentence=sentence['index'], word=k+1,
-                                text=word.text, start=word.start, end=word.end,
-                                **({} if i <= k < j else {'shared': True})))
+            changed.add(k)
         i = j
-    return records
+    # A timed word can be shared by both edges; report each word once, with its final interval.
+    return [dict(turn=sentence['turn'], sentence=sentence['index'], word=k+1, text=words[k].text,
+                 start=words[k].start, end=words[k].end, **({'shared': True} if aligned[k] else {}))
+            for k in sorted(changed)]
 
 
 def sentence_plan(turns, words, match_data):

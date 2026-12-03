@@ -61,6 +61,14 @@ class ScriptCaptions(unittest.TestCase):
             self.assertEqual(shared, [expected[0] if text.startswith('begin') else expected[-1]])
             self.assertEqual((projection.words[0].start, projection.words[-1].end), (0, 1))
 
+    def test_a_word_shared_by_both_edges_is_reported_once_with_its_final_interval(self):
+        turns = [dict(speaker='B', text='XX Begin YY.')]
+        projection = sentence_plan(turns, [(0,1,'Begin')], _match_alignment(turns, [(0,1,'Begin')]))
+        final = [(w.text, w.start, w.end) for w in projection.words]
+        self.assertEqual(final, [('XX',0,.5), ('Begin',.5,.75), ('YY.',.75,1)])
+        self.assertEqual([(r['text'], r['start'], r['end'], r.get('shared', False)) for r in projection.interpolated],
+                         [('XX',0,.5,False), ('Begin',.5,.75,True), ('YY.',.75,1,False)])
+
     def test_zero_duration_cues_join_a_same_speaker_neighbour(self):
         def word(text, start, end, speaker='B', sep=' ', last=False):
             return DisplayWord(text, sep, speaker, start, end, last)
