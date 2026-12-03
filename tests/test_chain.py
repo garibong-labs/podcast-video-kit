@@ -48,8 +48,8 @@ class ChainSchema(unittest.TestCase):
 class ScriptValues(unittest.TestCase):
     def test_complete_number_tokens_and_exact_display_spelling(self):
         cases = [
-            (70, ['70', '７０', '70과'], ['170', '70.5', 'v70', 'x_70', 'v170.70', 'seventy']),
-            (240, ['240이라는'], []),
+            (16, ['16', '１６', '16과'], ['116', '16.5', 'v16', 'x_16', 'v116.16', 'sixteen']),
+            (346, ['346이라는'], []),
             (2.5, ['2.5'], ['2']),
             (2, ['2'], ['2.0']),
             (-3, ['-3', '−3', '(-3)'], ['5-3', 'x-3', '5 - 3', '- 3', ')-3', ']-3', '_-3']),

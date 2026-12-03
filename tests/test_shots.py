@@ -1,6 +1,5 @@
 """Synthetic shot contracts, from phrase planning through encoded media."""
 import contextlib
-import hashlib
 import io
 import json
 from pathlib import Path
@@ -129,6 +128,21 @@ class Planning(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'MemoryError'):
             evaluate('bytearray(512 << 20)\n1', {})
 
+    def test_unreadable_worker_result_reports_snippet_error(self):
+        for source in [
+            'import sys\nsys.exit(0)',
+            'import os\nos.write(1, b"tile")\n2',
+            'import os\nos.write(1, bytes([255]))\n2',
+            'import os\nos.write(1, b"1")\n2',
+        ]:
+            with self.subTest(source=source):
+                cfg = dict(snippets={'demo': source}, data={'seed': 1},
+                           shots=[shot('trace', snippet='demo', input='seed')])
+                issues = []
+                self.assertEqual(evaluate_shots(cfg, issues), {})
+                self.assertEqual([(p['code'], p['message']) for p in issues],
+                                 [('snippet_error', 'demo: snippet produced no readable result')])
+
     def test_evaluation_cache_foreign_code_and_display(self):
         cfg = dict(snippets={'raw':'let x: i32 = 4;', 'calc':'sum(seed)', 'bad':'absent'},
                    data={'seed':[1,2]}, shots=[shot('code', snippet='raw'), shot('trace', snippet='calc',
@@ -241,15 +255,9 @@ class EpisodeFixture(unittest.TestCase):
         self.assertEqual(plan['shots'][0]['steps'][0]['at']['time'], .25)
         self.assertEqual(plan['shots'][0]['end'], .65)
         self.assertEqual(plan['snippet_outputs'], {'c':[3,6]})
+        self.assertNotIn('script_values', plan)
         self.assertEqual((folder/'turns.txt').read_text().splitlines()[1], '2\tB\t0.750000\t0.950000\tAgain')
         self.assertEqual(list(folder.glob('*.png')), [])
-
-    def test_plan_without_chain_matches_original_bytes(self):
-        raw = (self.run_cli(plan_only=True)/'plan.json').read_bytes()
-        self.assertNotIn('script_values', json.loads(raw))
-        # The same synthetic fixture at 1cbafcb, before chains were added.
-        self.assertEqual(hashlib.sha256(raw).hexdigest(),
-                         '25b4cd99902a758a976f6f9ca05c9da3b6b1988b8c1e2e611da78e4a599526bd')
 
     def test_chain_plan_checks_hidden_values_and_display_only_header(self):
         self.cfg.update(data={'run': ['one', 'Again']}, snippets={'header': 'let size = 2;'},

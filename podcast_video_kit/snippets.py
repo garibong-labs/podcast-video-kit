@@ -35,13 +35,16 @@ def _evaluate(source, data):
 def evaluate(source, data):
     try:
         worker = subprocess.run([sys.executable, '-I', '-S', str(Path(__file__).resolve())],
-                                input=json.dumps([source, data]), text=True, capture_output=True,
+                                input=json.dumps([source, data]).encode(), capture_output=True,
                                 timeout=2, check=False)
     except subprocess.TimeoutExpired as exc:
         raise ValueError('snippet exceeded its time limit') from exc
     if worker.returncode:
-        raise ValueError(worker.stderr.strip() or 'snippet exceeded worker limits')
-    return json.loads(worker.stdout)
+        raise ValueError(worker.stderr.decode(errors='replace').strip() or 'snippet exceeded worker limits')
+    try:
+        return json.loads(worker.stdout.decode())
+    except (ValueError, RecursionError) as exc:
+        raise ValueError('snippet produced no readable result') from exc
 
 
 def filter_indices(inputs, outputs):
@@ -89,6 +92,7 @@ if __name__ == '__main__':
             payload = json.dumps(_evaluate(*json.load(sys.stdin)), allow_nan=False)
         if len(payload) > 1_000_000:
             raise ValueError('snippet output exceeds 1 MB')
-        print(payload)
+        # Separate the result from direct fd writes so adjacent digits cannot merge.
+        print('\n' + payload)
     except Exception as exc:
         sys.exit(str(exc)[:500] or type(exc).__name__)
