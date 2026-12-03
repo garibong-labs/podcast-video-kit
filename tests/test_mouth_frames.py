@@ -206,7 +206,8 @@ class MouthFrameTests(unittest.TestCase):
         self.assertEqual(self.load()[1]['mouth_frame_fit'], self.show['mouth_frame_fit'])
         for fit in ({}, {'C': {'max_tone': 20}}, {'A': {}}, {'A': {'radii': [1]}}, {'A': {'radii': [0, 1]}},
                     {'A': {'radii': [1, 4]}}, {'A': {'center_y': 1.5}}, {'A': {'max_tone': True}},
-                    {'A': {'max_residual': 0}}, {'A': {'limit': 3}}, {'A': [1, 2]}):
+                    {'A': {'max_residual': 0}}, {'A': {'limit': 3}}, {'A': [1, 2]},
+                    {'A': {'max_tone': 10**310}}, {'A': {'radii': [1, 10**310]}}, {'A': {'center_y': -10**310}}):
             self.show['mouth_frame_fit'] = fit
             with self.subTest(fit=fit), self.assertRaisesRegex(Problems, 'mouth_frame_fit'):
                 self.load()
@@ -238,6 +239,12 @@ class MouthFrameTests(unittest.TestCase):
         np.testing.assert_array_equal(np.asarray(posed)[outside], np.asarray(original)[outside])
         self.assertEqual(wide.fit, fit)
         self.assertIn('defaults', FrameFit().describe())
+        # An eight-pixel lip width still composites with the defaults, but not through a sliver.
+        small = Image.new('RGBA', (80, 60), (200, 150, 120, 255))
+        mask = _frame_regions(small, (.5, .5, .1))[4]
+        self.assertEqual(mask.getextrema(), (0, 255))
+        with self.assertRaisesRegex(ValueError, 'too small'):
+            _frame_regions(small, (.5, .5, .1), FrameFit(radii=(0.95, 0.055), center_y=0.0))
         self.assertIn('show override: radii, center_y', fit.describe())
 
     def test_frame_fit_limits_replace_the_defaults(self):
@@ -256,6 +263,10 @@ class MouthFrameTests(unittest.TestCase):
             read_portrait(args.portrait_a, self.point, 'A', paths)
         self.assertEqual([(p['index'], p['measure'], p['limit']) for p in cm.exception.entries],
                          [(2, 'tone', MAX_RING_TONE)])
+        # A non-strict read keeps the composited poses and hands the problem to the caller.
+        _, _, kept = read_portrait(args.portrait_a, self.point, 'A', paths, strict=False)
+        self.assertEqual(len(kept.patches), 4)
+        self.assertEqual(kept.issues, cm.exception.entries)
         _, _, frames = read_portrait(args.portrait_a, self.point, 'A', paths, FrameFit(max_tone=25))
         self.assertAlmostEqual(frames.scores[2].tone, 20)
         with self.assertRaises(Problems) as cm:
@@ -272,6 +283,10 @@ class MouthFrameTests(unittest.TestCase):
         ShotRenderer(args, cfg, self.font, [], [], [], states([], 1), {}, (0, 1), issues)
         self.assertEqual([(p['code'], p['voice'], p['index'], p['measure']) for p in issues],
                          [('mouth_frame_misaligned', 'A', 2, 'tone')])
+        # The run is blocked, but the sheet exists so the pose can be judged before any limit changes.
+        with Image.open(args.output/'hosts-check.png') as sheet:
+            self.assertGreater(sheet.height, 2*(layout.DIAMETER+50))
+        (args.output/'hosts-check.png').unlink()
         self.show['mouth_frame_fit'] = {'A': {'max_tone': 25}}
         args, cfg = self.load()
         issues = []
@@ -292,7 +307,7 @@ class MouthFrameTests(unittest.TestCase):
         def problems(cfg):
             issues = []
             ShotRenderer(args, cfg, self.font, [], [], [], states([], 1), {}, (0, 1), issues)
-            return [(p['code'], p['voice'], p.get('part')) for p in issues]
+            return [(p['code'], p.get('voice'), p.get('part')) for p in issues]
 
         self.assertEqual(problems(cfg), [])
         # The centred 16:9 area of a 240 x 160 portrait spans rows 12.5 to 147.5.
@@ -309,6 +324,16 @@ class MouthFrameTests(unittest.TestCase):
         Image.new('RGB', (128, 72), '#405060').save(self.shared/'studio.png')
         args.studio_wide = self.shared/'studio.png'
         self.assertEqual(problems(dict(cfg, mouth_motion={'B': self.point})), [])
+        # That holds for a configured studio that fails to decode: only the studio is reported.
+        args.studio_wide.write_bytes(b'not an image')
+        self.assertEqual(problems(dict(cfg, mouth_motion={'B': self.point})), [('invalid_image', None, None)])
+        # The cover fit crops a 160 x 120 portrait at exactly row 15, without rounding.
+        args.studio_wide = None
+        Image.new('RGB', (160, 120), '#d0a080').save(args.portrait_a)
+        for row, expected in ((14, [('host_outside_view', 'A', 'mouth')]), (15, [])):
+            with self.subTest(mouth_top=row):
+                motion = {'A': [.5, (row+12.5)/120, .2], 'B': self.point}
+                self.assertEqual(problems(dict(cfg, mouth_motion=motion)), expected)
 
     def test_shot_selection_in_both_views(self):
         args, cfg = self.load()

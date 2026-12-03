@@ -1,6 +1,6 @@
 """Prepare local portrait poses and select them by speech amplitude."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import math
 
 import numpy as np
@@ -126,8 +126,8 @@ class FrameFit:
 
 
 def _number(value, low, high, *, open_low=False):
-    return (type(value) in (int, float) and math.isfinite(value)
-            and (low < value if open_low else low <= value) and value <= high)
+    # Comparisons reject NaN and infinities, and accept any size of JSON integer without converting it.
+    return type(value) in (int, float) and (low < value if open_low else low <= value) and value <= high
 
 
 def parse_mouth_frame_fit(value):
@@ -169,6 +169,8 @@ class MouthFrames:
     patches: list[Image.Image]
     scores: list[RingScores]
     fit: FrameFit = FrameFit()
+    # Limit problems kept by a non-strict read, so the poses can still be inspected.
+    issues: list = field(default_factory=list)
 
     def pose(self, image, level):
         posed = image.copy()
@@ -203,6 +205,9 @@ def _frame_regions(image, point, fit=FrameFit()):
     # Smoothstep feathers from the opaque core to zero at the ellipse boundary.
     u = np.clip((1-radius)/(1-FRAME_CORE), 0, 1)
     mask = Image.fromarray(np.rint(255*u*u*(3-2*u)).astype('uint8'))
+    if mask.getextrema()[1] < 255:
+        # No pixel centre falls inside the opaque core, so every pose would show the original mouth.
+        raise ValueError('Mouth frame ellipse is too small for this lip width to composite any pixel fully')
     return outer, area, ring, patch, mask
 
 
@@ -261,12 +266,13 @@ def _tone_match(original, edited, lip_width, area, ring):
     return Image.fromarray(corrected), RingScores(float(tone), float(residual))
 
 
-def _read_mouth_frames(paths, signature, image, bounds, point, speaker, fit):
+def _read_mouth_frames(paths, signature, image, bounds, point, speaker, fit, strict=True):
     outer, area, ring, box, mask = _frame_regions(image, point, fit)
     reference = image.crop(outer)
     original = image.crop(box)
     local_box = (box[0]-outer[0], box[1]-outer[1], box[2]-outer[0], box[3]-outer[1])
     patches, scores, issues = [], [], []
+    unusable = False
     for index, path in enumerate(paths):
         where = dict(voice=speaker, index=index)
         label = f'mouth_frames.{speaker}[{index}]'
@@ -276,10 +282,12 @@ def _read_mouth_frames(paths, signature, image, bounds, point, speaker, fit):
                 if actual != signature:
                     issues.append(problem('mouth_frame_size',
                         f'{label}: size, mode and orientation {actual} must match {signature}', **where))
+                    unusable = True
                     continue
                 frame = ImageOps.exif_transpose(src).convert('RGBA')
         except (OSError, ValueError, Image.DecompressionBombError) as exc:
             issues.append(problem('invalid_image', f'{label}: {exc}', **where))
+            unusable = True
             continue
         corrected, score = _tone_match(reference, frame.crop(outer), point[2]*image.width, area, ring)
         for measure, value, limit in (('tone', score.tone, fit.max_tone),
@@ -292,13 +300,15 @@ def _read_mouth_frames(paths, signature, image, bounds, point, speaker, fit):
         patch.putalpha(original.getchannel('A'))
         patches.append(patch)
         scores.append(score)
-    if issues:
+    # A frame over a ring limit is still composited. A non-strict caller receives the poses with
+    # the problems attached, shows them for inspection and reports the problems itself.
+    if issues and (strict or unusable):
         raise Problems(issues)
     l, t, r, b = box
-    return MouthFrames((l-bounds[0], t-bounds[1], r-bounds[0], b-bounds[1]), patches, scores, fit)
+    return MouthFrames((l-bounds[0], t-bounds[1], r-bounds[0], b-bounds[1]), patches, scores, fit, issues)
 
 
-def read_portrait(path, point=None, speaker=None, frames=None, fit=None):
+def read_portrait(path, point=None, speaker=None, frames=None, fit=None, *, strict=True):
     try:
         with Image.open(path) as src:
             signature = _signature(src)
@@ -312,7 +322,7 @@ def read_portrait(path, point=None, speaker=None, frames=None, fit=None):
     if frames is not None:
         if mouth is None:
             raise ValueError(f'mouth_frames.{speaker} requires mouth_motion.{speaker}')
-        mouth = _read_mouth_frames(frames, signature, image, bounds, point, speaker, fit or FrameFit())
+        mouth = _read_mouth_frames(frames, signature, image, bounds, point, speaker, fit or FrameFit(), strict)
     return image, bounds, mouth
 
 

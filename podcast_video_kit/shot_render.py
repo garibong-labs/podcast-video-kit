@@ -49,8 +49,9 @@ def _view_problems(speaker, image, bounds, face, mouth):
                               'the centred 16:9 area shown in the full-frame hosts view', voice=speaker, part='face'))
     if mouth is not None:
         l, t, r, b = (mouth.box[0]+bounds[0], mouth.box[1]+bounds[1], mouth.box[2]+bounds[0], mouth.box[3]+bounds[1])
-        # The cover fit rounds its crop to whole pixels.
-        if l < left-1 or t < top-1 or r > right+1 or b > bottom+1:
+        # The cover fit crops at these fractional source coordinates without rounding them.
+        eps = 1e-6
+        if l < left-eps or t < top-eps or r > right+eps or b > bottom+eps:
             issues.append(problem('host_outside_view', f'Portrait {speaker}: the mouth area is outside '
                                   'the centred 16:9 area shown in the full-frame hosts view',
                                   voice=speaker, part='mouth'))
@@ -73,7 +74,12 @@ def _cover_mouth_box(image, bounds, mouth):
 
 def _inspection_row(speaker, samples, scores, fit):
     font = ImageFont.load_default()
-    labels = [f'{i}   tone {s.tone:.2f}   residual {s.residual:.2f}' for i, s in enumerate(scores)]
+
+    def score(name, value, limit):
+        return f'{name} {value:.2f}' + (f' > {limit:g}' if value > limit else '')
+
+    labels = [f'{i}   {score("tone", s.tone, fit.max_tone)}   {score("residual", s.residual, fit.max_residual)}'
+              for i, s in enumerate(scores)]
     settings = fit.describe()
     width = 12 + max([ceil(font.getlength(label)) for label in labels]
                      + [img.width for img in samples if img is not None])
@@ -99,6 +105,9 @@ class Hosts:
         self.accents = _ACCENT | cfg['hosts'].get('accent', {})
         self.circle, self.idle, self.wide = {}, {}, {}
         self.studio = None
+        # With a studio image configured, portraits never fill the frame, even if that image fails to decode.
+        self.full_frame = not args.studio_wide
+        self.frame_issues = []
         self.background = _gradient(layout.SIZE, layout.GRADIENT_TOP, layout.GRADIENT_BOTTOM)
         if args.studio_wide:
             try:
@@ -137,12 +146,16 @@ class Hosts:
             source = self.studio if self.studio is not None else self.wide[self.order[0]][0]
             self.background = ImageEnhance.Brightness(
                 source.filter(ImageFilter.GaussianBlur(layout.BLUR))).enhance(layout.BRIGHTNESS)
+        # Poses over a ring limit stay on the sheet for inspection. They still block the render.
+        issues.extend(self.frame_issues)
 
     def prepare(self, speaker, path, face, motion, frames, fit, check, slot):
-        image, bounds, mouth = read_portrait(path, motion, speaker, frames, fit)
+        image, bounds, mouth = read_portrait(path, motion, speaker, frames, fit, strict=False)
         box = face_box(image, face)
-        if self.studio is None and (view_issues := _view_problems(speaker, image, bounds, face, mouth)):
-            raise Problems(view_issues)
+        if self.full_frame and (view_issues := _view_problems(speaker, image, bounds, face, mouth)):
+            raise Problems([*(mouth.issues if frames else []), *view_issues])
+        if frames:
+            self.frame_issues.extend(mouth.issues)
         sample_box = _cover_mouth_box(image, bounds, mouth) if frames else None
         samples = []
         cropped = image.crop(bounds)
@@ -175,7 +188,7 @@ class Hosts:
             l, t, r, b = mouth.box
             draw.rectangle((bounds[0]+l, bounds[1]+t, bounds[0]+r, bounds[1]+b),
                            outline='#ffdf57', width=weight)
-        if self.studio is None:
+        if self.full_frame:
             # The part of the portrait that the full-frame hosts view shows.
             draw.rectangle(visible_box(image.size), outline='white', width=weight)
         original = ImageOps.contain(image, (d, d))
