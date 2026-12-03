@@ -201,6 +201,8 @@ def _frame_regions(image, point, fit=FrameFit()):
     if not ring.any():
         raise ValueError('Mouth frame alignment ring falls outside the portrait')
     left, top, right, bottom = patch = clipped_box(1)
+    if left >= right or top >= bottom:
+        raise ValueError('Mouth frame ellipse falls outside the portrait')
     radius = radius[top-t:bottom-t, left-l:right-l]
     # Smoothstep feathers from the opaque core to zero at the ellipse boundary.
     u = np.clip((1-radius)/(1-FRAME_CORE), 0, 1)
@@ -267,9 +269,18 @@ def _tone_match(original, edited, lip_width, area, ring):
 
 
 def _read_mouth_frames(paths, signature, image, bounds, point, speaker, fit, strict=True):
-    outer, area, ring, box, mask = _frame_regions(image, point, fit)
-    reference = image.crop(outer)
-    original = image.crop(box)
+    try:
+        outer, area, ring, box, mask = _frame_regions(image, point, fit)
+        reference = image.crop(outer)
+        original = image.crop(box)
+        # Transparent pixels stay transparent, so an ellipse or ring that only covers them does nothing.
+        if not ((np.asarray(mask) == 255) & (np.asarray(original.getchannel('A')) > 0)).any():
+            raise ValueError('Mouth frame ellipse covers no visible portrait pixel fully')
+        if not (ring & (np.asarray(reference.getchannel('A')) > 0)).any():
+            raise ValueError('Mouth frame alignment ring covers no visible portrait pixel')
+    except ValueError as exc:
+        raise ValueError(f'mouth_frames.{speaker}: {exc}. Check mouth_motion.{speaker} and any '
+                         f'mouth_frame_fit.{speaker}') from exc
     local_box = (box[0]-outer[0], box[1]-outer[1], box[2]-outer[0], box[3]-outer[1])
     patches, scores, issues = [], [], []
     unusable = False

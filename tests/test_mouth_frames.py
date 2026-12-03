@@ -335,6 +335,59 @@ class MouthFrameTests(unittest.TestCase):
                 motion = {'A': [.5, (row+12.5)/120, .2], 'B': self.point}
                 self.assertEqual(problems(dict(cfg, mouth_motion=motion)), expected)
 
+    def test_fit_must_reach_visible_pixels_and_names_the_voice(self):
+        portrait = Image.new('RGBA', (240, 160))
+        portrait.paste((200, 150, 120, 255), (0, 0, 240, 94))
+        path = self.shared/'margin.png'
+        portrait.save(path)
+        for fit, message in (
+            # The opaque core lies wholly in the transparent margin below row 93.
+            (FrameFit(radii=(0.95, 0.2), center_y=1.0), 'covers no visible portrait pixel fully'),
+            # Only the ring reaches the portrait; the ellipse ends exactly at its top edge.
+            (FrameFit(radii=(0.95, 0.5), center_y=-1.0), 'falls outside the portrait'),
+        ):
+            point = (.5, .5, .1) if fit.center_y > 0 else (.5, .075, .1)
+            with self.subTest(fit=fit), self.assertRaisesRegex(
+                    ValueError, rf'mouth_frames\.A: Mouth frame ellipse {message}.*mouth_frame_fit\.A'):
+                read_portrait(path, point, 'A', [path]*4, fit)
+        with self.assertRaisesRegex(ValueError, 'falls outside the portrait'):
+            _frame_regions(portrait, (.5, .075, .1), FrameFit(radii=(0.95, 0.5), center_y=-1.0))
+        # A ring that only covers transparent pixels cannot check anything.
+        island = Image.new('RGBA', (240, 160))
+        island.paste((200, 150, 120, 255), (100, 68, 140, 94))
+        island.save(path)
+        with self.assertRaisesRegex(ValueError, 'ring covers no visible portrait pixel'):
+            read_portrait(path, (.5, .5, .1), 'A', [path]*4, FrameFit(radii=(1.5, 1.2), center_y=0.0))
+
+    def test_studio_view_shows_each_pose_from_the_source_portrait(self):
+        # With a studio image, a tall portrait is allowed and its mouth lies outside the 16:9 cover crop.
+        base = Image.new('RGB', (160, 320), '#d0a080')
+        draw = ImageDraw.Draw(base)
+        for x in range(0, 160, 8):
+            draw.rectangle((x, 0, x+2, 319), fill='#384c53')
+        base.save(self.shared/'A.png')
+        for i in range(4):
+            frame = np.array(base, dtype=int)
+            frame[49:58, 72:89] = self.color('A', i)
+            if i == 2:
+                frame += 20
+            Image.fromarray(frame.astype('uint8')).save(self.shared/f'A_{i}.png')
+        Image.new('RGB', (128, 72), '#405060').save(self.shared/'studio.png')
+        self.show.update(studio_wide='studio.png', mouth_motion={'A': [.5, .16, .15], 'B': self.point},
+                         hosts={'face': {'A': [.5, .2, .25], 'B': [.5, .5, .25]}})
+        args, cfg = self.load()
+        args.output.mkdir()
+        issues = []
+        ShotRenderer(args, cfg, self.font, [], [], [], states([], 1), {}, (0, 1), issues)
+        self.assertEqual([(p['code'], p['voice'], p['index'], p['measure']) for p in issues],
+                         [('mouth_frame_misaligned', 'A', 2, 'tone')])
+        with Image.open(args.output/'hosts-check.png') as sheet:
+            seen = {color for _, color in sheet.convert('RGB').getcolors(sheet.width*sheet.height)}
+        for i in (0, 1, 3):
+            self.assertIn(self.color('A', i), seen)
+        # The rejected pose is there too, with its colour cast removed.
+        self.assertTrue(any(max(abs(a-b) for a, b in zip(color, self.color('A', 2))) <= 1 for color in seen))
+
     def test_shot_selection_in_both_views(self):
         args, cfg = self.load()
         args.output.mkdir()
