@@ -102,3 +102,55 @@ class ScriptCaptions(unittest.TestCase):
         aligned, _, _, counts, cues = _caption_plan(turns,words,matches,9)
         self.assertEqual(cues, captions(aligned,words,counts,9))
         self.assertEqual(cues[0]['text'], 'Go. Stay')
+
+    def test_nested_brackets_and_internal_commas_survive_timing_limits(self):
+        parts = 'Begin, see fn({key: [tile, block]}, tray) right now.'.split()
+        words = [DisplayWord(part, ' ', 'A', i*2, i*2+.2) for i, part in enumerate(parts)]
+        cues = group_captions(words, 30)
+        self.assertIn('fn({key: [tile, block]}, tray)', [c['text'] for c in cues])
+        self.assertFalse(any('forced_break' in c for c in cues))
+        # A comma inside a list must not win over a later outside word.
+        parts = 'Put [tile, block] here before lunch'.split()
+        words = [DisplayWord(part, ' ', 'A', i/8, (i+1)/8) for i, part in enumerate(parts)]
+        self.assertEqual(group_captions(words, 22)[0]['text'], 'Put [tile, block] here')
+
+    def test_only_actual_splits_inside_an_oversized_span_are_flagged(self):
+        parts = 'Read (large tokens [a b] then many more words) aloud.'.split()
+        words = [DisplayWord(part, ' ', 'A', i/8, (i+1)/8) for i, part in enumerate(parts)]
+        cues = group_captions(words, 13)
+        depth = 0
+        for cue in cues:
+            depth += cue['text'].count('(') - cue['text'].count(')')
+            self.assertEqual('forced_break' in cue, depth > 0)
+            self.assertEqual(cue['text'].count('['), cue['text'].count(']'))
+        self.assertTrue(any('forced_break' in cue for cue in cues))
+        self.assertEqual(' '.join(c['text'] for c in cues), ' '.join(parts))
+
+    def test_short_merge_order_normalization_actual_fit_and_exceptions(self):
+        from podcast_video_kit.script_captions import merge_short_cues
+
+        def cue(text, start, end, speaker='A', separator=' '):
+            return dict(text=text, start=start, end=end, speaker=speaker, _separator=separator)
+        left, small, right = cue('Before', 0, 1), cue('Oh,', 1.6, 2), cue('Afterwards', 2, 3)
+        def merge(rows, fits=lambda *args: True):
+            return merge_short_cues(rows, fits)
+
+        self.assertEqual([c['text'] for c in merge([left, small, right])], ['Before Oh,', 'Afterwards'])
+        self.assertEqual(merge([small, right])[0]['text'], 'Oh, Afterwards')
+        # Count normalized characters, respect the input separator, and
+        # retain a forced cut only if that boundary survives the merge.
+        flagged = dict(left, forced_break='oversized span')
+        joined, = merge([flagged, cue('e....!', 1, 2, separator='')])
+        self.assertEqual(joined['text'], 'Beforee....!')
+        self.assertNotIn('forced_break', joined)
+        self.assertNotIn('_separator', joined)
+        self.assertEqual(merge([left, dict(small, forced_break='size')])[0]['forced_break'], 'size')
+        for neighbor, reason in [(dict(left, speaker='B'), 'different speaker'),
+                                 (dict(left, end=.99), 'gap exceeds')]:
+            result = merge([neighbor, small])
+            self.assertEqual(len(result), 2)
+            self.assertIn(reason, result[1]['short_cue_reason'])
+        measured = merge([left, small], lambda *args: False)
+        self.assertIn('two-line fit', measured[1]['short_cue_reason'])
+        self.assertEqual(merge([small])[0]['short_cue_reason'], 'only cue')
+        self.assertEqual(len(merge([left, dict(small, text='abcdef')])), 2)

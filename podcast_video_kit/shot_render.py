@@ -8,8 +8,8 @@ from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageOps
 from . import shot_layout as layout
 from .mouth import Mouth, POSE_COUNT, mouth_level
 from .problems import problem
+from .script_captions import merge_short_cues
 from .render import _ACCENT, _SILENCE_RMS, _Timeline, _gradient
-from .shots import TEXT_CARDS
 
 
 def face_box(image, point):
@@ -133,6 +133,51 @@ def speaking_intervals(turns, gaps):
     return rows
 
 
+def caption_regions(states, studio):
+    regions = []
+    for i, state in enumerate(states):
+        start, end = state['start'], state['end']
+        if not studio and state['visual']['type'] == 'hosts':
+            wide_end = end
+            if i+1 < len(states) and states[i+1]['visual']['type'] != 'hosts':
+                wide_end = max(start, end-layout.FADE)
+            if start < wide_end:
+                regions.append(dict(start=start, end=wide_end, box=layout.HOST_CAPTION))
+            start = wide_end
+        if start < end:
+            regions.append(dict(start=start, end=end, box=layout.CAPTION))
+    return _Timeline.build('caption boxes', regions)
+
+
+def cue_boxes(regions, start, end):
+    """All caption geometries this interval occupies, including crossfades."""
+    i = regions.at(start)
+    boxes = set()
+    while 0 <= i < len(regions.rows) and regions.starts[i] < end:
+        boxes.add(regions.rows[i]['box'])
+        i += 1
+    return boxes
+
+
+def finalize_captions(cues, font, regions):
+    fitter = layout.CaptionFitter(font)
+
+    def fits(text, start, end, speaker):
+        try:
+            if regions is None:
+                # Script captions in the original studio use its wider overlay.
+                fitter._fit(text, 976 if speaker else 1104, 132, 36, 19, 'Caption', 2,
+                            preserve_spacing=True)
+            else:
+                for box in cue_boxes(regions, start, end):
+                    fitter.fit_caption(text, box)
+        except (OSError, ValueError):
+            return False
+        return True
+
+    return merge_short_cues(cues, fits)
+
+
 class ShotRenderer:
     def __init__(self, args, cfg, font, turns, cues, unmatched, states, outputs, window, issues):
         self.states = states
@@ -175,9 +220,6 @@ class ShotRenderer:
             if start >= b or end <= a or self.is_host(i):
                 continue
             where = dict(shot=state['shot'], step=state['step'], **state['anchor'])
-            if state['visual']['type'] in TEXT_CARDS:
-                issues.append(problem('not_implemented', f"Shot {state['shot']} uses {state['visual']['type']}", **where))
-                continue
             # A failed evaluation was already reported with its source anchor.
             name = state['actions'].get('swap_snippet', state['visual'].get('snippet'))
             if state['visual']['type'] == 'trace' and name not in outputs:
@@ -197,34 +239,14 @@ class ShotRenderer:
                 issues.append(problem('card_overflow', exc, bbox=layout.CARD, **where))
         # A cue that crosses a transition may need both layouts. Fit only
         # widths that will actually appear in this window.
-        regions = []
-        for i, state in enumerate(states):
-            start, end = state['start'], state['end']
-            if args.studio_wide is None and self.is_host(i):
-                wide_end = end
-                if i+1 < len(states) and not self.is_host(i+1):
-                    wide_end = max(start, end-layout.FADE)
-                if start < wide_end:
-                    regions.append(dict(start=start, end=wide_end, box=layout.HOST_CAPTION))
-                start = wide_end
-            if start < end:
-                regions.append(dict(start=start, end=end, box=layout.CAPTION))
-        self.caption_regions = _Timeline.build('caption boxes', regions)
+        self.caption_regions = caption_regions(states, args.studio_wide)
         for i, cue in enumerate(self.cues.rows):
             start, end = max(a, cue['start']), min(b, cue['end'])
             if start >= end or 'font' in font_errors:
                 continue
-            j = self.caption_regions.at(start)
-            while j >= 0 and j < len(regions) and regions[j]['start'] < end:
-                box = regions[j]['box']
-                j += 1
-                if (i, box) in self.caption_text:
-                    continue
-                x, y, right, bottom = box
+            for box in cue_boxes(self.caption_regions, start, end):
                 try:
-                    self.caption_text[i, box] = self.material._fit(
-                        cue['text'], right-x-2*layout.CAPTION_PAD_X, bottom-y-2*layout.CAPTION_PAD_Y,
-                        layout.CAPTION_SIZE, layout.CAPTION_MIN, 'Caption', 2, preserve_spacing=True)
+                    self.caption_text[i, box] = self.material.fit_caption(cue['text'], box)
                 except (OSError, ValueError) as exc:
                     issues.append(problem('caption_overflow', f'Caption {i+1}: {exc}', time=cue['start'], bbox=box))
 

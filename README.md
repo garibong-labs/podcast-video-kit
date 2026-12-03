@@ -1,6 +1,6 @@
 # Podcast Video Kit
 
-A local command-line tool that turns a Word script, a WAV recording, and two portraits into a 2D podcast video with automatic subtitles, optional mouth motion, and concept cards. A phrase-anchored shot list can also show code, comparisons, and computed values with both hosts on screen. No cloud service or Blender required.
+A local command-line tool that turns a Word script, a WAV recording, and two portraits into a 2D podcast video with automatic subtitles, optional mouth motion, and concept cards. A phrase-anchored shot list can also show code, comparisons, computed values, and text cards with both hosts on screen. No cloud service or Blender required.
 
 ## Technical specs
 
@@ -41,4 +41,4 @@ podcast-video-kit --config private/episode.json
 
 Paths are relative to the JSON file. Check `preview.mp4` in the output folder. For the full video, remove `preview` and set `output` to a new directory. Keep input media and settings private.
 
-[Episode settings and Whisper setup](docs/episodes.md) · [Development checks](docs/validation.md) · [Legacy reference](docs/baseline.md)
+[Producing episodes from a shot list](docs/producing-episodes.md) · [Episode settings and Whisper setup](docs/episodes.md) · [Development checks](docs/validation.md) · [Legacy reference](docs/baseline.md)

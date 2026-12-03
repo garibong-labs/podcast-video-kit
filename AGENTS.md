@@ -1,6 +1,6 @@
 # Development contract
 
-This is a public local-first media CLI project. Read README.md and docs/roadmap.md before changing it.
+This is a public local-first media CLI project. Read README.md and docs/roadmap.md before changing it. For episode production, follow the [operator guide](docs/producing-episodes.md).
 
 - Preserve the existing LICENSE. Do not invent redistribution rights for private media.
 - Never commit narration, transcripts, captions, generated images, recordings, rendered videos, local paths, user identities, credentials, payment data, provider configuration, or session logs. Use synthetic fixtures.

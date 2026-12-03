@@ -1,4 +1,4 @@
-"""Synthetic phase-one contracts, from phrase planning through encoded media."""
+"""Synthetic shot contracts, from phrase planning through encoded media."""
 import contextlib
 import io
 import json
@@ -188,7 +188,7 @@ class EpisodeFixture(unittest.TestCase):
         self.assertEqual((folder/'turns.txt').read_text().splitlines()[1], '2\tB\t0.750000\t0.950000\tAgain')
         self.assertEqual(list(folder.glob('*.png')), [])
 
-    def test_card_caption_occlusion_and_future_type_preflight(self):
+    def test_card_caption_occlusion_and_overflow_preflight(self):
         src = 'W'*250
         self.cfg['snippets'] = {'big':src}
         self.cfg['shots'] = [shot('code', snippet='big'), shot('values', anchor(1,'now'), name='v', data='seed'),
@@ -201,7 +201,8 @@ class EpisodeFixture(unittest.TestCase):
         with patch.object(layout.Material, 'layer', with_corner):
             folder = self.run_cli(1, storyboard=True)
         rows = json.loads((folder/'problems.json').read_text())
-        self.assertEqual({p['code'] for p in rows}, {'occlusion','not_implemented','card_overflow'})
+        self.assertEqual({p['code'] for p in rows}, {'occlusion','card_overflow'})
+        self.assertEqual([p['shot'] for p in rows if p['code']=='occlusion'], [2, 3])
         overlap = next(p for p in rows if p['code']=='occlusion')
         self.assertEqual((overlap['shot'],overlap['step'],overlap['turn'],overlap['time']), (2,0,1,.5))
         self.assertLess(overlap['bbox'][0], overlap['bbox'][2])
@@ -215,7 +216,7 @@ class EpisodeFixture(unittest.TestCase):
         folder = self.run_cli(1, storyboard=True, output='second', shots=cfg, caption_text='asr')
         self.assertIn('caption_overflow', {p['code'] for p in json.loads((folder/'problems.json').read_text())})
 
-    def test_visible_future_cards_only_and_exact_storyboard_states(self):
+    def test_window_includes_only_visible_storyboard_states(self):
         rows = self.cfg['shots']+[shot('chapter', anchor(2), label='L',title='T',subtitle='S')]
         folder = self.run_cli(storyboard=True, preview_turns=[1,1], shots=rows)
         frames = sorted(folder.glob('state-*.png'))
@@ -261,6 +262,154 @@ class EpisodeFixture(unittest.TestCase):
         material.outputs['rounded'] = [2.1,3.5]
         self.assertIsNone(ImageChops.difference(draw(trace, **swap, display_note='A'),
                                                 draw(trace, **swap, display_note='B')).getbbox())
+
+    def test_plan_and_srt_keep_forced_cuts_and_explain_short_cues(self):
+        from test_episode import docx
+        from podcast_video_kit.script_captions import MIN_CUE_CHARS
+        tokens = 'List (longword anotherword thirdword fourthword lastword) now.'.split()
+        docx(self.root/'script.docx', ['Script', 'A: '+' '.join(tokens), 'B: Yes.'])
+        timeline = [dict(word=' '+w, start=i/10, end=(i+1)/10)
+                    for i, w in enumerate([*tokens, 'Yes.'])]
+        (self.root/'cache.json').write_text(json.dumps({'segments': [{'words': timeline}]}))
+        out = self.run_cli(plan_only=True, shots=[])
+        cues = json.loads((out/'plan.json').read_text())['captions']
+        self.assertTrue(any(c.get('forced_break') and '(' in c['text'] for c in cues))
+        self.assertEqual(cues[-1]['short_cue_reason'], 'previous: different speaker')
+        self.assertTrue(all(c.get('short_cue_reason') for c in cues
+                            if len(episode.normalized(c['text'])) < MIN_CUE_CHARS))
+        self.assertEqual((out/'captions.srt').read_text(), episode.srt(cues))
+
+    def test_short_merge_measures_both_caption_boxes_across_a_cut(self):
+        from podcast_video_kit.shot_render import caption_regions, finalize_captions
+        regions = caption_regions([dict(start=0, end=2, visual={'type': 'hosts'}),
+                                   dict(start=2, end=3, visual={'type': 'chapter'})], None)
+        # Find the longest W string the narrower box can actually fit at
+        # minimum size in this fixture font. The next word fits only wide.
+        fitter = layout.CaptionFitter(self.root/'font.ttf')
+        word = 'W'
+        while True:
+            try:
+                fitter.fit_caption(word+'W', layout.CAPTION)
+            except ValueError:
+                break
+            word += 'W'
+        def join(end):
+            return finalize_captions([dict(start=0, end=1, text=word, speaker='A', _separator=''),
+                                      dict(start=1, end=end, text='W', speaker='A', _separator='')],
+                                     self.root/'font.ttf', regions)
+        self.assertEqual(len(join(1.5)), 1)
+        result = join(2.2)
+        self.assertEqual(len(result), 2)
+        self.assertIn('two-line fit', result[1]['short_cue_reason'])
+
+    def test_question_overflow_reports_its_anchor_without_clipping(self):
+        prompt = ' '.join(['Oversized question']*100)
+        folder = self.run_cli(1, storyboard=True, shots=[shot('question', number=1, text=prompt)])
+        rows = json.loads((folder/'problems.json').read_text())
+        self.assertEqual([(p['code'], p['shot'], p['step']) for p in rows], [('card_overflow', 1, 0)])
+        self.assertFalse(list(folder.glob('state-*.png')))
+
+    def test_text_card_reveals_and_bullet_positions(self):
+        from PIL import ImageColor
+        from podcast_video_kit import text_cards as card
+        material = layout.Material(self.root/'font.ttf', None, {}, {})
+        paper = Image.new('RGB', layout.SIZE, layout.PAPER)
+
+        def render(visual, **actions):
+            layer = material.layer(dict(visual=visual, actions=actions))
+            bbox = ImageChops.difference(layer, paper).getbbox()
+            self.assertIsNotNone(bbox)
+            self.assertLessEqual(abs((bbox[1]-layout.CARD[1])-(layout.CARD[3]-bbox[3])), 1)
+            self.assertIsNone(layout.occlusion(layer))
+            return layer
+
+        def has_color(layer, color):
+            return ImageColor.getrgb(color) in {rgb for _, rgb in layer.getcolors(layer.width*layer.height)}
+
+        chapter = render(dict(type='chapter', label='Unit', title='Tiles', subtitle='A workshop'))
+        self.assertTrue(has_color(chapter, card.ACCENT))
+        self.assertTrue(has_color(chapter, card.MUTED))
+        question = dict(type='question', number=3, text='How many tiles fit on a tray?')
+        self.assertFalse(has_color(render(question), card.SAND))
+        self.assertTrue(has_color(render(question, related=[4, 5]), card.SAND))
+        definition = dict(type='definition', term='Tray', text='A flat container')
+        self.assertFalse(has_color(render(definition), card.GREEN))
+        note = render(definition, note='Keep it level')
+        self.assertTrue(has_color(note, card.GREEN))
+        examples = render(definition, note='Keep it level', examples=['Wood', 'Steel'])
+        self.assertTrue(has_color(examples, card.SAND))
+        self.assertTrue(has_color(examples, card.GREEN))
+        table = render(dict(type='table', columns=['Use', 'Description'],
+                            rows=[['Stack', 'Arrange trays in a vertical pile']]))
+        self.assertTrue(has_color(table, card.SAND))
+
+        bullets = dict(type='bullets', title='Review', items=['Count the tiles', 'Stack the trays'])
+        hidden, first, both = (render(bullets, show=n) for n in range(3))
+        self.assertTrue(has_color(hidden, card.PALE_INK))
+        self.assertTrue(has_color(first, card.PALE_CIRCLE))
+        self.assertFalse(has_color(both, card.PALE_CIRCLE))
+        # Each transition repaints exactly one row. Its 48px circle fixes
+        # the top and bottom ink bounds even when the glyphs change colour.
+        a = ImageChops.difference(hidden, first).getbbox()
+        b = ImageChops.difference(first, both).getbbox()
+        self.assertEqual((a[0], a[3]-a[1]), (b[0], card.CIRCLE))
+        self.assertEqual(b[3]-b[1], card.CIRCLE)
+        self.assertLess(a[3], b[1])
+        self.assertEqual(ImageChops.difference(hidden, paper).getbbox(),
+                         ImageChops.difference(both, paper).getbbox())
+
+        # A wrapped last row can extend below the circle. The reveal must
+        # still leave the title and the complete first row pixel-identical.
+        bullets['items'][-1] = 'Move every tray to its labeled shelf. '*7
+        first, both = (render(bullets, show=n) for n in (1, 2))
+        top = ImageChops.difference(first, paper).getbbox()[1]
+        self.assertGreater(ImageChops.difference(first, both).getbbox()[1], top+card.CIRCLE)
+
+    def test_table_allocates_space_to_the_wider_column_and_wraps_its_cells(self):
+        from podcast_video_kit.text_cards import CELL_X, MEASURE, TextCard
+        material = layout.Material(self.root/'font.ttf', None, {}, {})
+        card = TextCard(material, layout.CARD[3]-layout.CARD[1])
+        description = 'ample space for each group '*15
+        for row in (['I', description], [description, 'I']):
+            with self.subTest(row=row), patch.object(card, 'text', wraps=card.text) as fit:
+                table = card.table(dict(columns=['X', 'Y'], rows=[row]), {})
+                widths = {c.args[0]: c.kwargs['width'] for c in fit.call_args_list}
+                self.assertGreater(widths[description], widths['I'])
+                self.assertEqual(widths[description]+widths['I']+4*CELL_X, table.width)
+                self.assertEqual(table.width, MEASURE)
+                self.assertLessEqual(table.height, card.height)
+
+    def test_code_caption_uses_same_mono_size_arrow_accent_and_clearance(self):
+        material = layout.Material(self.root/'font.ttf', self.root/'font.ttf',
+                                   {'snippets': {'sample': 'x = []'}}, {})
+        # Capture the actual drawing calls to verify the selected face and
+        # point size, as well as the final pixel clearance after centering.
+        code, caption = [], []
+        orig_text = ImageDraw.ImageDraw.text
+        orig_multi = ImageDraw.ImageDraw.multiline_text
+        def record_code(draw, xy, text, *args, **kwargs):
+            if text == 'x = []':
+                code.append(kwargs['font'])
+            return orig_text(draw, xy, text, *args, **kwargs)
+        def record_caption(draw, xy, text, *args, **kwargs):
+            if text == '→ collect(x)':
+                caption.append(kwargs['font'])
+            return orig_multi(draw, xy, text, *args, **kwargs)
+        with patch.object(ImageDraw.ImageDraw, 'text', record_code), \
+                patch.object(ImageDraw.ImageDraw, 'multiline_text', record_caption):
+            image = material.layer(dict(visual=dict(type='code', snippet='sample', caption='collect(x)'),
+                                        actions=dict(highlight=[1], reveal_caption=True)))
+        self.assertEqual(code, caption)
+        self.assertEqual(code, [material.mono(layout.CODE_SIZE)])
+        from PIL import ImageColor
+        colors = {k: ImageColor.getrgb(k) for k in (layout.HIGHLIGHT, layout.ACCENT)}
+        rows = {k: [] for k in colors}
+        for y in range(layout.CARD[1], layout.CARD[3]):
+            scan = {rgb for _, rgb in image.crop((0, y, image.width, y+1)).getcolors(image.width)}
+            for k, rgb in colors.items():
+                if rgb in scan:
+                    rows[k].append(y)
+        self.assertGreaterEqual(min(rows[layout.ACCENT])-max(rows[layout.HIGHLIGHT])-1, 40)
 
     def test_optional_studio_and_full_frame_fallback(self):
         from podcast_video_kit.shot_render import Hosts

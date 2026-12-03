@@ -1,6 +1,7 @@
 """Project reviewed script sentences and display words onto the existing ASR alignment."""
 from bisect import bisect_right
 from dataclasses import dataclass
+from itertools import accumulate
 import re
 
 from .episode import _asr_character_spans, _caption_speaker, normalized
@@ -170,31 +171,122 @@ def asr_captions(turns, words, matches, limit):
     return group_captions(display, limit)
 
 
+MIN_CUE_CHARS = 6
+CUE_GAP = .6
+
+
+def _bracket_boundaries(words, limit):
+    """Mark word boundaries inside brackets, measuring nested spans independently."""
+    depth, protected = [0]*(len(words)+1), [0]*(len(words)+1)
+    stack = []
+    position = 0
+    closing = {')': '(', ']': '[', '}': '{'}
+    def mark(opening, end):
+        _, start, first = opening
+        depth[start+1] += 1
+        depth[end+1] -= 1
+        if position-first+1 <= limit:
+            protected[start+1] += 1
+            protected[end+1] -= 1
+
+    for i, word in enumerate(words):
+        if i and words[i-1].speaker != word.speaker:
+            while stack:
+                mark(stack.pop(), i-1)
+        position += len(word.separator)
+        for char in word.text:
+            position += 1
+            if char in '([{':
+                stack.append((char, i, position))
+            elif char in closing and stack and stack[-1][0] == closing[char]:
+                mark(stack.pop(), i)
+    while stack:
+        mark(stack.pop(), len(words)-1)
+    return list(accumulate(depth)), list(accumulate(protected))
+
+
 def group_captions(words, limit):
-    """Choose the last complete sentence, then clause, in each admissible window."""
+    """Pack balanced expressions as units. An oversized span permits word cuts."""
+    depth, protected = _bracket_boundaries(words, limit)
     cues = []
     i = 0
     while i < len(words):
         first = words[i]
-        length = len(first.text)
-        j = i + 1
+        j, length = i, 0
+        sentence = clause = outside = None
         while j < len(words):
-            word = words[j]
-            length += len(word.separator) + len(word.text)
-            if (word.speaker != first.speaker or length > limit or word.start-words[j-1].end > .6
-                    or word.end-first.start > 5):
+            # Include both ends of an expression even if its spoken duration
+            # exceeds the ordinary five-second window or has an internal pause.
+            end = j+1
+            while protected[end]:
+                end += 1
+            unit = sum(len(w.text)+len(w.separator) for w in words[j:end])
+            length += unit - (len(first.separator) if j == i else 0)
+            if j > i and (words[j].speaker != first.speaker or length > limit or
+                          (not depth[j] and (words[j].start-words[j-1].end > CUE_GAP or
+                                             words[end-1].end-first.start > 5))):
                 break
-            j += 1
-        # A zero-time leading/trailing estimate belongs with audible words
-        # whenever possible, even when it falls on a punctuation boundary.
-        def last_break(predicate):
-            return next((k+1 for k in range(j-1, i-1, -1)
-                         if words[k].end > first.start and predicate(words[k])), None)
-        stop = last_break(lambda w: w.sentence_end) or last_break(lambda w: w.text.endswith((',', ';'))) or j
+            j = end
+            last = words[j-1]
+            if not depth[j] and last.end > first.start:
+                outside = j
+                if last.sentence_end:
+                    sentence = j
+                if last.text.endswith((',', ';')):
+                    clause = j
+        stop = sentence or clause or outside or j
         text = first.text + ''.join(w.separator+w.text for w in words[i+1:stop])
-        cues.append(dict(start=first.start, end=words[stop-1].end, speaker=first.speaker, text=text))
+        cue = dict(start=first.start, end=words[stop-1].end, speaker=first.speaker, text=text,
+                   _separator=first.separator)
+        if depth[stop]:
+            cue['forced_break'] = 'bracketed span exceeds cue length limit'
+        cues.append(cue)
         i = stop
     return cues
+
+
+def merge_short_cues(cues, fits):
+    """Merge adjacent timed cues, retaining the original script/ASR separator."""
+    result = []
+    pending = [c.copy() for c in reversed(cues)]
+
+    def merge(left, right):
+        if left['speaker'] != right['speaker']:
+            return None, 'different speaker'
+        if right['start']-left['end'] > CUE_GAP + 1e-9:
+            return None, 'gap exceeds 0.6 seconds'
+        text = left['text'] + right['_separator'] + right['text']
+        if not fits(text, left['start'], right['end'], left['speaker']):
+            return None, 'two-line fit unavailable'
+        joined = dict(left, text=text, end=right['end'])
+        joined.pop('forced_break', None)
+        joined.pop('short_cue_reason', None)
+        if 'forced_break' in right:
+            joined['forced_break'] = right['forced_break']
+        return joined, None
+
+    while pending:
+        cue = pending.pop()
+        if len(normalized(cue['text'])) < MIN_CUE_CHARS:
+            reasons = []
+            if result:
+                joined, reason = merge(result[-1], cue)
+                if joined:
+                    result.pop()
+                    pending.append(joined)
+                    continue
+                reasons.append('previous: '+reason)
+            if pending:
+                joined, reason = merge(cue, pending[-1])
+                if joined:
+                    pending[-1] = joined
+                    continue
+                reasons.append('next: '+reason)
+            cue['short_cue_reason'] = ', '.join(reasons) or 'only cue'
+        result.append(cue)
+    for cue in result:
+        cue.pop('_separator')
+    return result
 
 
 def turn_listing(turns, sentences):

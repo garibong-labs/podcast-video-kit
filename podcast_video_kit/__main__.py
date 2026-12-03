@@ -252,6 +252,11 @@ def build(args, cfg):
         plan['shots'] = resolve_shots(cfg['shots'], aligned, character_start_times(words, match_data), issues, unspoken)
         plan['snippet_outputs'] = evaluate_shots(cfg, issues)
         locate_problems(issues, plan['shots'])
+        shot_states = states(plan['shots'], float(duration))
+    if shot_mode or args.caption_text == 'script':
+        from .shot_render import caption_regions, finalize_captions
+        regions = caption_regions(shot_states, args.studio_wide) if shot_mode else None
+        cues = plan['captions'] = finalize_captions(cues, font, regions)
     if estimates:
         plan['estimated_word_timings'] = estimates
         boundaries = sum(row.get('kind') == 'neighbor_boundary' for row in estimates)
@@ -277,7 +282,7 @@ def build(args, cfg):
             if not args.storyboard:
                 _validate_cue_frames(cues, first, last, offset, end, float(offset) if args.preview_turns else 0, issues)
             renderer = ShotRenderer(args, cfg, font, aligned, cues, unmatched_words,
-                states(plan['shots'], float(duration)), plan['snippet_outputs'], (float(offset), float(end)), issues)
+                shot_states, plan['snippet_outputs'], (float(offset), float(end)), issues)
             extra = (renderer,)
             if issues:
                 raise Problems(issues)

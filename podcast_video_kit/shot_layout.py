@@ -7,13 +7,15 @@ import re
 from PIL import Image, ImageChops, ImageDraw, ImageFont
 
 from .render import TextFitter, load_font
+from .shots import TEXT_CARDS
+from .text_cards import ACCENT, INK, MUTED, TextCard
 from .snippets import filter_indices, format_values
 
 
 SIZE = (1280, 720)
 CARD = (40, 28, 1240, 528)
 RADIUS = 24
-PAPER, INK, MUTED = '#f7f1e6', '#2b2420', '#8a7a6c'
+PAPER = '#f7f1e6'
 HIGHLIGHT, DIFF, SAME = '#ffe08a', '#f6b98a', '#cfe8c8'
 CENTRES = ((150, 630), (1130, 630))
 DIAMETER, RING, DIM = 250, 8, .70
@@ -35,7 +37,7 @@ SHADOW_OFFSET, SHADOW_BLUR, SHADOW_FILL = 9, 9, (0, 0, 0, 155)
 GRADIENT_TOP, GRADIENT_BOTTOM = (26, 45, 54), (13, 25, 34)
 CODE_TAB, CODE_ROW_GAP, CODE_TEXT_Y = 4, 10, 4
 CODE_PAD, HIGHLIGHT_RADIUS, UNDERLINE_WIDTH = 8, 6, 3
-TITLE_HEIGHT, TITLE_ADVANCE, CODE_CAPTION_HEIGHT = 42, 52, 54
+TITLE_HEIGHT, TITLE_ADVANCE, CODE_CAPTION_GAP = 42, 52, 40
 BOX_RADIUS, BOX_BORDER, BOX_PAD_X, BOX_PAD_Y = 14, 2, 7, 6
 BOX_FILL, DROP_INK = '#fffdfa', '#aa5740'
 STRIKE_PAD, STRIKE_WIDTH = 10, 4
@@ -104,10 +106,20 @@ def occlusion(layer):
     return Image.composite(ink, Image.new('RGB', SIZE), _host_mask()).getbbox()
 
 
-class Material(TextFitter):
-    def __init__(self, font, code_font, cfg, outputs):
+class CaptionFitter(TextFitter):
+    def __init__(self, font):
         self._font_path = font
         self._fonts = {}
+
+    def fit_caption(self, text, box):
+        x, y, right, bottom = box
+        return self._fit(text, right-x-2*CAPTION_PAD_X, bottom-y-2*CAPTION_PAD_Y,
+                         CAPTION_SIZE, CAPTION_MIN, 'Caption', 2, preserve_spacing=True)
+
+
+class Material(CaptionFitter):
+    def __init__(self, font, code_font, cfg, outputs):
+        super().__init__(font)
         self.snippets = cfg.get('snippets', {})
         self.data = cfg.get('data', {})
         self.outputs = outputs
@@ -137,11 +149,17 @@ class Material(TextFitter):
             top += TITLE_ADVANCE
         caption = visual.get('caption') if actions.get('reveal_caption') else None
         if caption:
-            bottom -= CODE_CAPTION_HEIGHT
+            caption = "→ " + caption
         for size in range(CODE_SIZE, CODE_MIN-1, -1):
             font = self.mono(size)
             row_h = sum(font.getmetrics()) + CODE_ROW_GAP
-            if (max(map(len, panels))*row_h <= bottom-top and
+            block_end = top + max(map(len, panels))*row_h
+            if caption:
+                bounds = draw.multiline_textbbox((0, 0), caption, font=font)
+                if (bounds[2]-bounds[0] > width-CODE_GUTTER or
+                        block_end+CODE_CAPTION_GAP+bounds[3]-bounds[1] > bottom):
+                    continue
+            if (block_end <= bottom and
                     all(font.getlength(line) <= width-CODE_GUTTER-2*CODE_PAD and
                         font.getbbox(line)[2]-min(0, font.getbbox(line)[0]) <= width-CODE_GUTTER-2*CODE_PAD
                         for lines in panels for line in lines)):
@@ -149,8 +167,8 @@ class Material(TextFitter):
         else:
             raise ValueError('Code exceeds panel width or height at minimum font size')
         if caption:
-            caption_y = top + max(map(len, panels))*row_h + CODE_CAPTION_HEIGHT//2
-            self.label(draw, caption, SIZE[0]//2, caption_y, CONTENT_RIGHT-CONTENT_LEFT, CODE_CAPTION_HEIGHT)
+            draw.multiline_text((CONTENT_LEFT+CODE_GUTTER-bounds[0], block_end+CODE_CAPTION_GAP-bounds[1]),
+                                caption, font=font, fill=ACCENT)
         skeletons = [skeleton(lines) for lines in panels] if compare else []
         for p, lines in enumerate(panels):
             x = CONTENT_LEFT + p*(width+COMPARE_GAP)
@@ -230,12 +248,16 @@ class Material(TextFitter):
         layer = Image.new('RGB', SIZE, PAPER)
         draw = ImageDraw.Draw(layer)
         visual, actions = state['visual'], state['actions']
+        bounds = None
         if visual['type'] in ('code', 'code_compare'):
             self.code(draw, visual, actions)
+        elif visual['type'] in TEXT_CARDS:
+            bounds = TextCard(self, CARD[3]-CARD[1]).draw(layer, CARD, visual, actions)
         else:
             self.values(draw, visual, actions)
         paper = Image.new('RGB', SIZE, PAPER)
-        bounds = ImageChops.difference(layer, paper).getbbox()
+        if bounds is None:
+            bounds = ImageChops.difference(layer, paper).getbbox()
         if bounds:
             left, top, right, bottom = bounds
             height = bottom - top
