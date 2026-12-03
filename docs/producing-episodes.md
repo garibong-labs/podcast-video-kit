@@ -24,7 +24,7 @@ Save this as `private/show.json` with your own measurements. Confirm the voice l
 
 ## Workflow
 
-1. **Get the turn list.** Create `private/run-turns.json`. Supply the episode's DOCX, section heading, WAV and timing cache from that recording (or a prepared local Whisper model). Start with an empty shot list. The libraries below support the synthetic shot examples later in the guide.
+1. **Get the turn list.** Create `private/run-turns.json` using only the paths the user named for this episode's DOCX, WAV, word-timestamp cache, show file and portraits. Verify that the cache is for that WAV and check the portrait paths in the show file. Supply the section heading and use a prepared local Whisper model if the user selected that timing source. If an input is missing and you find a candidate elsewhere, report its absolute path, size and modification time and wait for confirmation before using it. List the absolute paths of the inputs actually used in every run report. Start with an empty shot list. The libraries below support the synthetic shot examples later in the guide.
 
    ```json
    {
@@ -93,6 +93,7 @@ Save this as `private/show.json` with your own measurements. Confirm the voice l
 
 ## Authoring rules
 
+- Use only the script, narration, word-timestamp cache, show file and portrait paths the user named for the episode. If an input is missing, report the absolute path, file size and modification time of any candidate you found elsewhere. Wait for the user to confirm it before use. Every report must list the absolute paths of the inputs actually used.
 - Never type a displayed result. Copy the script's input data into `data`. Point a values card at that input and let the CLI evaluate trace snippets on it for outputs.
 - Every on-screen claim, label, example and input must come from the script. When the script gives a pattern without data, use a code card with the pattern.
 - Declare every display transform with `display` and `display_note`. The CLI adds the note when the formatted output differs from Python's representation.
@@ -258,4 +259,4 @@ Use `shot`, `step` (zero means opening state), `turn`, `phrase`, absolute `time`
 | `caption_no_frame` | A cue has no sampled frame in the render window | Verify word timings against audio and check the excerpt boundaries. |
 | `preflight_error` | Other input, alignment, filesystem or media command failure | Read the underlying message and correct the named input or dependency. |
 
-In `plan.json`, `captions[].forced_break` explains a word-boundary cut inside an oversized bracketed expression. `short_cue_reason` explains why an unusually short cue stayed separate. Review these with the absolute SRT times. See the episode settings for alignment coverage, repair details and display options. [Episode settings](episodes.md)
+In `plan.json`, `captions[].forced_break` explains a word-boundary cut inside an oversized bracketed expression or code run. `short_cue_reason` explains why an unusually short cue stayed separate. Review these with the absolute SRT times. See the episode settings for alignment coverage, repair details and display options. [Episode settings](episodes.md)

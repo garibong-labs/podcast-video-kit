@@ -1,7 +1,7 @@
 """Project reviewed script sentences and display words onto the existing ASR alignment."""
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from dataclasses import dataclass
-from itertools import accumulate
+from itertools import accumulate, groupby
 import re
 
 from .episode import _asr_character_spans, _caption_speaker, normalized
@@ -12,6 +12,9 @@ from .episode import _asr_character_spans, _caption_speaker, normalized
 UNSPOKEN_SENTENCE_COVERAGE = .25
 SENTENCE_BREAK = re.compile(r'(?<=[.!?])\s+')
 DISPLAY_WORD = re.compile(r'\S+')
+# Syllables and jamo (including compatibility, extended and halfwidth forms).
+HANGUL = re.compile(r'[\u1100-\u11ff\u3130-\u318f\ua960-\ua97f\uac00-\ud7a3\ud7b0-\ud7ff\uffa0-\uffdc]')
+CODE_SYMBOLS = frozenset(':=+-*/<>()[]{}_.')
 
 
 @dataclass
@@ -205,15 +208,53 @@ def _bracket_boundaries(words, limit):
     return list(accumulate(depth)), list(accumulate(protected))
 
 
+def _code_runs(text):
+    """Yield character spans of maximal qualifying runs in one speaker's text."""
+    start = None
+    for token in DISPLAY_WORD.finditer(text):
+        head = HANGUL.split(token[0], maxsplit=1)[0]
+        if head:
+            if start is None:
+                start = token.start()
+                qualifies = previous_comma = False
+            qualifies = qualifies or previous_comma or not CODE_SYMBOLS.isdisjoint(head)
+            previous_comma = head.endswith(',')
+            end = token.end()
+        elif start is not None:
+            if qualifies:
+                yield start, end
+            start = None
+    if start is not None and qualifies:
+        yield start, end
+
+
+def _code_boundaries(words, limit, protected):
+    inside = [False] * (len(words) + 1)
+    offset = 0
+    for _, group in groupby(words, key=lambda w: w.speaker):
+        # ASR can split one printed token or supply several in one timed word.
+        pieces = [w.separator + w.text for w in group]
+        ends = list(accumulate(map(len, pieces)))
+        for start, end in _code_runs(''.join(pieces)):
+            for index in range(bisect_right(ends, start), bisect_left(ends, end)):
+                boundary = offset + index + 1
+                inside[boundary] = True
+                if end - start <= limit or not words[boundary].separator:
+                    protected[boundary] = True
+        offset += len(pieces)
+    return inside
+
+
 def group_captions(words, limit):
-    """Pack balanced expressions as units. An oversized span permits word cuts."""
+    """Pack bracketed expressions and code runs as units when they fit."""
     depth, protected = _bracket_boundaries(words, limit)
+    in_code = _code_boundaries(words, limit, protected)
     cues = []
     i = 0
     while i < len(words):
         first = words[i]
         j, length = i, 0
-        sentence = clause = outside = None
+        best = None
         while j < len(words):
             # Include both ends of an expression even if its spoken duration
             # exceeds the ordinary five-second window or has an internal pause.
@@ -222,24 +263,28 @@ def group_captions(words, limit):
                 end += 1
             unit = sum(len(w.text)+len(w.separator) for w in words[j:end])
             length += unit - (len(first.separator) if j == i else 0)
-            if j > i and (words[j].speaker != first.speaker or length > limit or
-                          (not depth[j] and (words[j].start-words[j-1].end > CUE_GAP or
-                                             words[end-1].end-first.start > 5))):
-                break
+            if j > i:
+                timing_limit = words[j].start-words[j-1].end > CUE_GAP or words[end-1].end-first.start > 5
+                if (words[j].speaker != first.speaker or length > limit or
+                        (timing_limit and not (depth[j] or in_code[j]))):
+                    break
             j = end
             last = words[j-1]
             if not depth[j] and last.end > first.start:
-                outside = j
-                if last.sentence_end:
-                    sentence = j
-                if last.text.endswith((',', ';')):
-                    clause = j
-        stop = sentence or clause or outside or j
+                # Prefer leaving runs intact, then sentences, clauses, and the
+                # furthest available word boundary at the same priority.
+                priority = 2 if last.sentence_end else int(last.text.endswith((',', ';')))
+                rank = (not in_code[j], priority, j)
+                if best is None or rank > best:
+                    best = rank
+        stop = best[-1] if best else j
         text = first.text + ''.join(w.separator+w.text for w in words[i+1:stop])
         cue = dict(start=first.start, end=words[stop-1].end, speaker=first.speaker, text=text,
                    _separator=first.separator)
         if depth[stop]:
             cue['forced_break'] = 'bracketed span exceeds cue length limit'
+        elif in_code[stop]:
+            cue['forced_break'] = 'code run exceeds cue length limit'
         cues.append(cue)
         i = stop
     return cues

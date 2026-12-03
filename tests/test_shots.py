@@ -267,13 +267,20 @@ class EpisodeFixture(unittest.TestCase):
         from test_episode import docx
         from podcast_video_kit.script_captions import MIN_CUE_CHARS
         tokens = 'List (longword anotherword thirdword fourthword lastword) now.'.split()
-        docx(self.root/'script.docx', ['Script', 'A: '+' '.join(tokens), 'B: Yes.'])
-        timeline = [dict(word=' '+w, start=i/10, end=(i+1)/10)
-                    for i, w in enumerate([*tokens, 'Yes.'])]
+        run = 'tile_count = previous_count + incoming_count'
+        docx(self.root/'script.docx', ['Script', 'A: '+' '.join(tokens), 'B: '+run, 'A: Yes.'])
+        timeline = [dict(word=' '+w, start=i/16, end=(i+1)/16)
+                    for i, w in enumerate([*tokens, *run.split(), 'Yes.'])]
         (self.root/'cache.json').write_text(json.dumps({'segments': [{'words': timeline}]}))
         out = self.run_cli(plan_only=True, shots=[])
         cues = json.loads((out/'plan.json').read_text())['captions']
         self.assertTrue(any(c.get('forced_break') and '(' in c['text'] for c in cues))
+        code_cues = [c for c in cues if c['speaker'] == 'B']
+        self.assertGreater(len(code_cues), 1)
+        self.assertEqual(' '.join(c['text'] for c in code_cues), run)
+        for cue in code_cues[:-1]:
+            self.assertEqual(cue['forced_break'], 'code run exceeds cue length limit')
+        self.assertNotIn('forced_break', code_cues[-1])
         self.assertEqual(cues[-1]['short_cue_reason'], 'previous: different speaker')
         self.assertTrue(all(c.get('short_cue_reason') for c in cues
                             if len(episode.normalized(c['text'])) < MIN_CUE_CHARS))

@@ -70,14 +70,14 @@ class ScriptCaptions(unittest.TestCase):
             _caption_plan(turns,words,match,38,'script')
 
     def test_a_wholly_unspoken_turn_has_no_invented_speaker_timing(self):
-        turns = [dict(text='Start now.', speaker='A'), dict(text='ZZ!', speaker='B'),
-                 dict(text='Last words.', speaker='A')]
+        turns = [dict(text='Start now!', speaker='A'), dict(text='ZZ!', speaker='B'),
+                 dict(text='Last words!', speaker='A')]
         words = [(0,1,'Start now'), (2,3,' Last words')]
         match = _match_alignment(turns,words)
         aligned, _, _, _, cues = _caption_plan(turns,words,match,38,'script')
         self.assertIsNone(aligned[1]['start'])
         self.assertIsNone(aligned[1]['end'])
-        self.assertEqual([c['text'] for c in cues], ['Start now.','Last words.'])
+        self.assertEqual([c['text'] for c in cues], ['Start now!','Last words!'])
         raw_turns, *_ = _caption_plan(turns, words, match)
         self.assertIsNone(raw_turns[1]['start'])
 
@@ -104,10 +104,10 @@ class ScriptCaptions(unittest.TestCase):
         self.assertEqual(cues[0]['text'], 'Go. Stay')
 
     def test_nested_brackets_and_internal_commas_survive_timing_limits(self):
-        parts = 'Begin, see fn({key: [tile, block]}, tray) right now.'.split()
+        parts = '이제 보면 fn({key: [tile, 블록]}, tray) 끝이 납니다.'.split()
         words = [DisplayWord(part, ' ', 'A', i*2, i*2+.2) for i, part in enumerate(parts)]
         cues = group_captions(words, 30)
-        self.assertIn('fn({key: [tile, block]}, tray)', [c['text'] for c in cues])
+        self.assertIn('fn({key: [tile, 블록]}, tray)', [c['text'] for c in cues])
         self.assertFalse(any('forced_break' in c for c in cues))
         # A comma inside a list must not win over a later outside word.
         parts = 'Put [tile, block] here before lunch'.split()
@@ -115,7 +115,7 @@ class ScriptCaptions(unittest.TestCase):
         self.assertEqual(group_captions(words, 22)[0]['text'], 'Put [tile, block] here')
 
     def test_only_actual_splits_inside_an_oversized_span_are_flagged(self):
-        parts = 'Read (large tokens [a b] then many more words) aloud.'.split()
+        parts = '먼저 (large tokens [a b] then many more words) 읽어요.'.split()
         words = [DisplayWord(part, ' ', 'A', i/8, (i+1)/8) for i, part in enumerate(parts)]
         cues = group_captions(words, 13)
         depth = 0
@@ -125,6 +125,37 @@ class ScriptCaptions(unittest.TestCase):
             self.assertEqual(cue['text'].count('['), cue['text'].count(']'))
         self.assertTrue(any('forced_break' in cue for cue in cues))
         self.assertEqual(' '.join(c['text'] for c in cues), ' '.join(parts))
+
+    def test_code_runs_fit_as_whole_cues(self):
+        for run in ('lambda n: n * 2.5를', 'lambda a, b: a + b', 'math.floor를',
+                    'scale_fn = scale_up', 'count = count + size', 'for tile in tiles:',
+                    'Two-part label이', '12, 24, 36'):
+            with self.subTest(run=run):
+                parts = ['표현은', *run.split(), '라고']
+                words = [DisplayWord(part, ' ', 'A', i*2, i*2+.2)
+                         for i, part in enumerate(parts)]
+                cues = group_captions(words, len(run))
+                self.assertEqual([cue['text'] for cue in cues], ['표현은', run, '라고'])
+                self.assertFalse(any('forced_break' in cue for cue in cues))
+
+    def test_unmarked_english_and_a_final_comma_can_break(self):
+        for parts in (['Tile', 'Count에서.'], ['Tile', 'Count,', '다음']):
+            with self.subTest(parts=parts):
+                words = [DisplayWord(part, ' ', 'A', i, i+.1) for i, part in enumerate(parts)]
+                cues = group_captions(words, 30)
+                self.assertEqual([cue['text'] for cue in cues], parts)
+                self.assertFalse(any('forced_break' in cue for cue in cues))
+
+    def test_code_runs_follow_printed_whitespace_across_asr_pieces(self):
+        words = [DisplayWord('먼저 pack', '', 'A', 0, .2),
+                 DisplayWord('_tiles', '', 'A', 1, 1.2),
+                 DisplayWord('= rows', ' ', 'A', 2, 2.2),
+                 DisplayWord('다음', ' ', 'A', 3, 3.2)]
+        cues = group_captions(words, 30)
+        self.assertEqual([cue['text'] for cue in cues], ['먼저 pack_tiles = rows', '다음'])
+        cues = group_captions(words, 10)
+        self.assertEqual([cue['text'] for cue in cues], ['먼저 pack_tiles', '= rows', '다음'])
+        self.assertEqual(['forced_break' in cue for cue in cues], [True, False, False])
 
     def test_short_merge_order_normalization_actual_fit_and_exceptions(self):
         from podcast_video_kit.script_captions import merge_short_cues
