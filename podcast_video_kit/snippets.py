@@ -1,27 +1,14 @@
-"""Evaluate the local, data-only Python subset in an isolated worker."""
+"""Evaluate trusted Python snippets in a separate local worker."""
 import ast
+import builtins
+from contextlib import redirect_stdout
 import json
 import math
+import os
 from pathlib import Path
 import re
 import subprocess
 import sys
-
-
-FUNCTIONS = {fn.__name__: fn for fn in (
-    abs, all, any, bool, enumerate, filter, float, int, len, list, map, max, min,
-    range, reversed, round, sorted, str, sum, tuple, zip,
-)}
-NODES = (
-    ast.Module, ast.Expr, ast.Assign, ast.AugAssign, ast.For, ast.If, ast.IfExp, ast.Lambda,
-    ast.arguments, ast.arg, ast.Name, ast.Load, ast.Store, ast.Constant, ast.List,
-    ast.Tuple, ast.Dict, ast.Subscript, ast.Slice, ast.Call, ast.keyword, ast.Attribute,
-    ast.ListComp, ast.GeneratorExp, ast.comprehension, ast.BinOp, ast.UnaryOp,
-    ast.BoolOp, ast.Compare, ast.Add, ast.Sub, ast.Mult, ast.Div, ast.FloorDiv,
-    ast.Mod, ast.Pow, ast.USub, ast.UAdd, ast.Not, ast.And, ast.Or, ast.Eq, ast.NotEq,
-    ast.Lt, ast.LtE, ast.Gt, ast.GtE, ast.In, ast.NotIn, ast.FunctionDef,
-    ast.Return, ast.Pass, ast.Break, ast.Continue,
-)
 
 
 def scalar(value):
@@ -36,18 +23,7 @@ def _evaluate(source, data):
     tree = ast.parse(source)
     if not tree.body or not isinstance(tree.body[-1], ast.Expr):
         raise ValueError('end the snippet with an expression')
-    for node in ast.walk(tree):
-        if not isinstance(node, NODES):
-            raise ValueError(f'unsupported Python syntax: {type(node).__name__}')
-        if isinstance(node, ast.Attribute) and node.attr != 'append':
-            raise ValueError('only list.append attribute access is supported')
-        if isinstance(node, ast.Name) and node.id.startswith('_'):
-            raise ValueError('private names are unavailable')
-        if isinstance(node, ast.FunctionDef) and (node.decorator_list or node.name.startswith('_')):
-            raise ValueError('use a plain named function')
-    # Only JSON data and these pure functions enter the namespace. The AST
-    # cannot import, inspect Python objects, or obtain file or network handles.
-    namespace = {**data, '__builtins__': FUNCTIONS}
+    namespace = {'__name__': '__main__', **data, '__builtins__': builtins.__dict__}
     expr = ast.Expression(tree.body.pop().value)
     exec(compile(tree, '<snippet>', 'exec'), namespace)
     result = eval(compile(expr, '<snippet>', 'eval'), namespace)
@@ -108,7 +84,9 @@ if __name__ == '__main__':
         if sys.platform.startswith('linux'):
             resource.setrlimit(resource.RLIMIT_AS, (256 << 20, 256 << 20))
         resource.setrlimit(resource.RLIMIT_CPU, (1, 1))
-        payload = json.dumps(_evaluate(*json.load(sys.stdin)), allow_nan=False)
+        # Reserve stdout for the result, even when lesson code calls print().
+        with open(os.devnull, 'w') as discard, redirect_stdout(discard):
+            payload = json.dumps(_evaluate(*json.load(sys.stdin)), allow_nan=False)
         if len(payload) > 1_000_000:
             raise ValueError('snippet output exceeds 1 MB')
         print(payload)

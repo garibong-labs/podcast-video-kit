@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -74,13 +75,58 @@ class Planning(unittest.TestCase):
         src = 'def twice(x):\n    return x * 2\nout = []\nfor n in seed:\n    out.append(twice(n))\nout'
         self.assertEqual(evaluate(src, {'seed': [2, 6]}), [4, 12])
         self.assertEqual(evaluate('list(filter(lambda n: n > 1, seed))', {'seed':[1,3]}), [3])
-        for invalid in ('import socket\n1', 'open("file")', 'seed.__class__', '1 / 0', 'out = 1',
+        for invalid in ('1 / 0', 'out = 1', 'float("inf")',
                         '[float("inf")]', '{"no": "objects"}', '[[2]]'):
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):
                 evaluate(invalid, {'seed': []})
         with patch('podcast_video_kit.snippets.subprocess.run', side_effect=subprocess.TimeoutExpired('worker', 2)):
             with self.assertRaisesRegex(ValueError, 'time limit'):
                 evaluate('1', {})
+
+    def test_worker_accepts_ordinary_python_and_standard_library(self):
+        cases = [
+            ('from functools import reduce\nreduce(lambda a, b: a + b, seed, 0)', 5),
+            ('from functools import reduce\nreduce(lambda a, b: a if a > b else b, seed)', 3),
+            ('" small tile ".strip().upper()', 'SMALL TILE'),
+            ('import math\nmath.prod(seed)', 6),
+            ('import itertools\nlist(itertools.accumulate(seed))', [2, 5]),
+            ('x = 0\nwhile x < 4:\n    x += 1\nx', 4),
+            ('class Tile:\n    size = 3\nTile().size', 3),
+            ('print(seed)\nseed.__class__.__name__', 'list'),
+        ]
+        for source, expected in cases:
+            with self.subTest(source=source):
+                self.assertEqual(evaluate(source, {'seed': [2, 3]}), expected)
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder)/'tile.txt'
+            path.write_text('tile')
+            self.assertEqual(evaluate('with open(path) as f:\n    tile = f.read()\ntile',
+                                      {'path': str(path)}), 'tile')
+
+    def test_worker_data_names_shadow_builtins(self):
+        self.assertEqual(evaluate('sum', {'sum': 7}), 7)
+        with self.assertRaisesRegex(ValueError, 'not callable'):
+            evaluate('sum([2, 3])', {'sum': 7})
+
+    def test_worker_limits_and_unavailable_package_report_snippet_errors(self):
+        for source, message in [
+            ('while True:\n    pass\n0', 'limit'),
+            ('import socket\nsocket.create_connection(("127.0.0.1", 1))', 'network access is disabled'),
+            ('import PIL\n1', 'No module named'),
+            ('"x" * 1000001', 'exceeds 1 MB'),
+        ]:
+            with self.subTest(source=source):
+                issues = []
+                cfg = dict(snippets={'demo': source}, data={'seed': 1},
+                           shots=[shot('trace', snippet='demo', input='seed')])
+                self.assertEqual(evaluate_shots(cfg, issues), {})
+                self.assertEqual([row['code'] for row in issues], ['snippet_error'])
+                self.assertIn(message, issues[0]['message'])
+
+    @unittest.skipUnless(sys.platform.startswith('linux'), 'worker memory limit is Linux-only')
+    def test_worker_memory_limit(self):
+        with self.assertRaisesRegex(ValueError, 'MemoryError'):
+            evaluate('bytearray(512 << 20)\n1', {})
 
     def test_evaluation_cache_foreign_code_and_display(self):
         cfg = dict(snippets={'raw':'let x: i32 = 4;', 'calc':'sum(seed)', 'bad':'absent'},

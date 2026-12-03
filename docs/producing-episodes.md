@@ -112,6 +112,7 @@ The ellipse and both limits were measured on one pair of portraits. A show in an
 
 ## Authoring rules
 
+- Run only configs you wrote or reviewed. Trace snippets execute on the local machine with your permissions. Worker limits guard against accidental or runaway code. A hostile config can still access your files.
 - Use only the script, narration, word-timestamp cache, show file and portrait paths the user named for the episode. If an input is missing, report the absolute path, file size and modification time of any candidate you found elsewhere. Wait for the user to confirm it before use. Every report must list the absolute paths of the inputs actually used.
 - Never type a displayed result. Copy the script's input data into `data`. Point a values card at that input and let the CLI evaluate trace snippets on it for outputs.
 - Every on-screen claim, label, example and input must come from the script. When the script gives a pattern without data, use a code card with the pattern.

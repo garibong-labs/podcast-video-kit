@@ -10,3 +10,7 @@ Before publishing any change:
 5. Never weaken TLS validation to get a push or download working.
 
 If credentials are exposed, revoke/rotate them first and contact the repository owner privately. Do not paste the values into a public issue. Automated searches are supplementary; they do not prove the absence of sensitive information.
+
+## Trusting episode configs
+
+Trace snippets are Python code that runs on the local machine with your permissions. Run only configs you wrote or reviewed. Worker resource limits and the socket audit hook guard against accidental or runaway code. A hostile config can still read or change files you can access.
