@@ -20,7 +20,8 @@ Portraits are EXIF-oriented, contain-fitted without cropping visible pixels,
 and composited with alpha over colored mattes. Only the first image of an
 animated source is used. The current speaker gets a lit label and level meter
 above the silence threshold. Optional ``mouth_motion`` landmarks add cached
-audio-driven poses to that speaker only, not face detection or phoneme lip sync.
+audio-driven poses to that speaker. Optional ``mouth_frames`` supply the rest
+and three open poses as local edits of the original portrait.
 Short turns stay wide; longer turns allow one close-up after a wide lead-in.
 RMS and ASR gaps within a turn never change the shot. There is no font
 fallback; supply a scalable font with glyphs and shaping support for the
@@ -42,10 +43,10 @@ from pathlib import Path
 import re
 import unicodedata
 
-from PIL import Image, ImageChops, ImageDraw, ImageFont, ImageOps
+from PIL import Image, ImageChops, ImageDraw, ImageFont
 
 from .problems import Problems, problem
-from .mouth import Mouth, POSE_COUNT, mouth_level, parse_mouth_motion
+from .mouth import MouthFrames, POSE_COUNT, mouth_level, parse_mouth_motion, read_portrait
 
 
 _SIZE = (1280, 720)
@@ -141,17 +142,11 @@ def _load_portrait(path: Path) -> Image.Image:
     return _read_portrait(path)[0]
 
 
-def _read_portrait(path, point=None, speaker=None):
-    try:
-        with Image.open(path) as source:
-            portrait = ImageOps.exif_transpose(source).convert("RGBA")
-    except (OSError, ValueError, Image.DecompressionBombError) as exc:
-        raise ValueError(f"Cannot decode portrait {path}: {exc}") from exc
-    bounds = portrait.getbbox()  # RGBA getbbox uses alpha, not hidden RGB values.
-    if bounds is None:
-        raise ValueError(f"Cannot use portrait {path}: portrait is fully transparent")
-    mouth = Mouth.locate(portrait, bounds, point, speaker) if point is not None else None
-    return (portrait.crop(bounds) if bounds != (0, 0, *portrait.size) else portrait), mouth
+def _read_portrait(path, point=None, speaker=None, frames=None):
+    portrait, bounds, mouth = read_portrait(path, point, speaker, frames)
+    if bounds != (0, 0, *portrait.size):
+        portrait = portrait.crop(bounds)
+    return portrait, mouth
 
 
 def _wrap(text: str, font: ImageFont.FreeTypeFont, width: int, max_lines: int,
@@ -277,7 +272,8 @@ class Renderer(TextFitter):
         self, portrait_a: Path, portrait_b: Path, font_path: Path, title: str,
         turns: list[dict], cues: list[dict], scenes: list[dict], fps: float = 24,
         *, unmatched_words: Iterable[dict] = (), frame_window: range | None = None,
-        mouth_motion: dict | None = None, time_origin: float = 0, caption_lines: int | None = None,
+        mouth_motion: dict | None = None, mouth_frames: dict | None = None,
+        time_origin: float = 0, caption_lines: int | None = None,
     ) -> None:
         self._time_origin = time_origin
         self._fps = float(fps)
@@ -319,13 +315,17 @@ class Renderer(TextFitter):
             self._scene_text[i] = self._layout_concept(self._scenes.starts[i], self._scenes.rows[i])
         self._studio = _gradient(_SIZE, (26, 45, 54), (13, 25, 34))
         points = parse_mouth_motion(mouth_motion) if mouth_motion is not None else {}
-        studios, mouths = {}, {}
+        studios, mouths, resting = {}, {}, {}
         for speaker, path in (("A", portrait_a), ("B", portrait_b)):
-            studios[speaker], mouths[speaker] = _read_portrait(path, points.get(speaker), speaker)
+            studios[speaker], mouths[speaker] = _read_portrait(
+                path, points.get(speaker), speaker, (mouth_frames or {}).get(speaker))
+            mouth = mouths[speaker]
+            resting[speaker] = (mouth.pose(studios[speaker], 0) if isinstance(mouth, MouthFrames)
+                                else studios[speaker])
         # Seven static frames: idle wide, live wide for either host, and quiet/live
         # close frames for either host. Source images are released after setup.
-        self._room_frames = self._make_rooms(studios)
-        self._mouth_patches = self._make_mouth_patches(studios, mouths)
+        self._room_frames = self._make_rooms(resting)
+        self._mouth_patches = self._make_mouth_patches(studios, mouths, resting)
         self._last_scene: tuple[int, Image.Image] | None = None
         self._last_caption: tuple[int, int, Image.Image] | None = None
 
@@ -416,7 +416,7 @@ class Renderer(TextFitter):
         frame.paste(tile, origin)
         self._panel_label(frame, speaker, x, y, w, h, False)
 
-    def _make_mouth_patches(self, portraits, mouths):
+    def _make_mouth_patches(self, portraits, mouths, rest_portraits):
         patches = {}
         for speaker, mouth in mouths.items():
             if mouth is None:
@@ -425,7 +425,7 @@ class Renderer(TextFitter):
             views = [(view, *self._tile_geometry(x, y, w, h), inset)
                      for view, (x, y, w, h, inset) in
                      (("wide", _WIDE_PANELS[speaker]), (speaker, _CLOSE_PANEL))]
-            resting = [self._portrait_tile(portrait, speaker, size, inset)
+            resting = [self._portrait_tile(rest_portraits[speaker], speaker, size, inset)
                        for _, _, size, inset in views]
             for level in range(1, POSE_COUNT):
                 posed = mouth.pose(portrait, level)

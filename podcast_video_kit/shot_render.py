@@ -6,8 +6,8 @@ from math import ceil
 from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageOps
 
 from . import shot_layout as layout
-from .mouth import Mouth, POSE_COUNT, mouth_level
-from .problems import problem
+from .mouth import POSE_COUNT, mouth_level, read_portrait
+from .problems import Problems, problem
 from .script_captions import merge_short_cues
 from .render import _ACCENT, _SILENCE_RMS, _Timeline, _gradient
 
@@ -27,6 +27,36 @@ def oriented(path):
         return ImageOps.exif_transpose(src).convert('RGBA')
 
 
+def _cover_mouth_box(image, bounds, mouth):
+    """Visible part of the source mouth box after the centered full-frame cover fit."""
+    w, h = layout.SIZE
+    scale = max(w/image.width, h/image.height)
+    dx = (w-image.width*scale)/2 + bounds[0]*scale
+    dy = (h-image.height*scale)/2 + bounds[1]*scale
+    l, t, r, b = mouth.box
+    left, right = max(0, round(l*scale+dx)), min(w, round(r*scale+dx))
+    top, bottom = max(0, round(t*scale+dy)), min(h, round(b*scale+dy))
+    if left < right and top < bottom:
+        return left, top, right, bottom
+    return None
+
+
+def _inspection_row(speaker, samples, scores):
+    width = max([114] + [img.width+12 for img in samples if img is not None])
+    height = max((img.height for img in samples if img is not None), default=20)
+    row = Image.new('RGB', (width*POSE_COUNT+24, height+64), '#262322')
+    draw = ImageDraw.Draw(row)
+    draw.text((12, 6), f'Voice {speaker}   |   mouth at full hosts-view scale', fill='white')
+    for index, (sample, score) in enumerate(zip(samples, scores)):
+        x = 12+index*width
+        if sample is None:
+            draw.text((x, 30), 'Outside view', fill='white')
+        else:
+            row.paste(sample, (x, 28))
+        draw.text((x, height+34), f'{index}   MAE {score:.2f}', fill='white')
+    return row
+
+
 class Hosts:
     def __init__(self, args, cfg, issues):
         self.order = cfg['hosts'].get('order', ['A', 'B'])
@@ -43,42 +73,58 @@ class Hosts:
         self.mask = Image.new('L', (d, d))
         ImageDraw.Draw(self.mask).ellipse((0, 0, d-1, d-1), fill=255)
         check = Image.new('RGB', (2*d+80, 2*(d+50)), '#262322')
+        frame_rows = []
         for slot, speaker in enumerate(self.order):
             try:
-                self.prepare(speaker, getattr(args, 'portrait_'+speaker.lower()),
-                             cfg['hosts']['face'][speaker], cfg.get('mouth_motion', {}).get(speaker),
-                             check, slot)
+                row = self.prepare(speaker, getattr(args, 'portrait_'+speaker.lower()),
+                                   cfg['hosts']['face'][speaker], cfg.get('mouth_motion', {}).get(speaker),
+                                   cfg.get('mouth_frames', {}).get(speaker), check, slot)
+                if row is not None:
+                    frame_rows.append(row)
+            except Problems as exc:
+                issues.extend(exc.entries)
             except (OSError, ValueError, Image.DecompressionBombError) as exc:
                 issues.append(problem('invalid_portrait', f'Portrait {speaker}: {exc}'))
         if len(self.wide) == 2:
+            if frame_rows:
+                size = (max(check.width, *(row.width for row in frame_rows)),
+                        check.height + sum(row.height for row in frame_rows))
+                sheet = Image.new('RGB', size, '#262322')
+                sheet.paste(check)
+                y = check.height
+                for row in frame_rows:
+                    sheet.paste(row, (0, y))
+                    y += row.height
+                check = sheet
             check.save(args.output/'hosts-check.png')
             source = self.studio if self.studio is not None else self.wide[self.order[0]][0]
             self.background = ImageEnhance.Brightness(
                 source.filter(ImageFilter.GaussianBlur(layout.BLUR))).enhance(layout.BRIGHTNESS)
 
-    def prepare(self, speaker, path, face, motion, check, slot):
-        image = oriented(path)
-        bounds = image.getbbox()
-        if bounds is None:
-            raise ValueError('Portrait is fully transparent')
+    def prepare(self, speaker, path, face, motion, frames, check, slot):
+        image, bounds, mouth = read_portrait(path, motion, speaker, frames)
         box = face_box(image, face)
-        mouth = Mouth.locate(image, bounds, motion, speaker) if motion else None
+        sample_box = _cover_mouth_box(image, bounds, mouth) if frames else None
+        samples = []
         cropped = image.crop(bounds)
         circles, wides = [], []
         d = layout.DIAMETER
         for level in range(POSE_COUNT if mouth else 1):
             pose = image.copy()
-            if level:
+            if level or frames:
                 pose.paste(mouth.pose(cropped, level), bounds[:2])
             tile = pose.resize((d, d), Image.Resampling.LANCZOS, box=box)
             matte = Image.new('RGB', tile.size, layout.MUTED)
             matte.paste(tile, mask=tile.getchannel('A'))
             circles.append(matte)
-            if self.studio is None:
+            if self.studio is None or frames:
                 cover = ImageOps.fit(pose, layout.SIZE, method=Image.Resampling.LANCZOS)
                 wide = self.background.copy()
                 wide.paste(cover, mask=cover.getchannel('A'))
-                wides.append(wide)
+                if self.studio is None:
+                    wides.append(wide)
+                if frames:
+                    samples.append(wide.crop(sample_box) if sample_box else None)
         self.circle[speaker] = circles
         self.wide[speaker] = wides
         self.idle[speaker] = ImageEnhance.Brightness(circles[0]).enhance(layout.DIM)
@@ -95,6 +141,8 @@ class Hosts:
         check.paste(original, (12+(d-original.width)//2, y+(d-original.height)//2), original)
         check.paste(circles[0], (d+46, y), self.mask)
         ImageDraw.Draw(check).text((12, y-20), f'Voice {speaker}   |   landmarks and screen crop', fill='white')
+        if frames:
+            return _inspection_row(speaker, samples, mouth.scores)
 
     def draw(self, material, active, level, recent=None):
         if material is None:
@@ -186,7 +234,7 @@ class ShotRenderer:
         self.turns = _Timeline.build('turns', timed_turns)
         self.speaking = _Timeline.build('turns', speaking_intervals(timed_turns, unmatched))
         self.cues = _Timeline.build('cues', cues)
-        invalid_hosts = any(p['code'] != 'unknown_key' and p.get('field') in ('hosts', 'mouth_motion')
+        invalid_hosts = any(p['code'] != 'unknown_key' and p.get('field') in ('hosts', 'mouth_motion', 'mouth_frames')
                             for p in issues)
         self.hosts = None if invalid_hosts else Hosts(args, cfg, issues)
         self.material = layout.Material(font, args.code_font, cfg, outputs)

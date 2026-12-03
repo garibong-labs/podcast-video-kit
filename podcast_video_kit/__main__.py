@@ -159,6 +159,7 @@ def make_video(args, directory, config, turns, cues, scenes, duration, font, unm
                             config.get('title', 'Podcast'), [t for t in turns if t['start'] is not None],
                             cues, scenes, fps=FPS,
                             unmatched_words=unmatched_words, mouth_motion=config.get('mouth_motion'),
+                            mouth_frames=config.get('mouth_frames'),
                             frame_window=range(first, last) if preview else None, time_origin=origin,
                             caption_lines=2 if args.caption_text == 'script' else None)
     audio = directory / 'audio.m4a'

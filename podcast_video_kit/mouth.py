@@ -1,12 +1,15 @@
-"""Local, amplitude-driven portrait poses; no face model or external assets."""
+"""Prepare local portrait poses and select them by speech amplitude."""
 
 from dataclasses import dataclass
 import math
 
-from PIL import Image, ImageChops, ImageDraw, ImageFilter
+import numpy as np
+from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageOps, ImageStat
+
+from .problems import Problems, problem
 
 
-POSE_COUNT = 4  # Resting pose is the original portrait, plus three open poses.
+POSE_COUNT = 4
 
 
 def parse_mouth_motion(value):
@@ -78,6 +81,107 @@ class Mouth:
         result = image.copy()
         result.paste(posed, self.box[:2])
         return result
+
+
+# Ellipse radii in lip widths on the EXIF-oriented portrait.
+FRAME_RADII = (1.6, 1.1)
+RING_SCALE = 1.20
+MAX_RING_MAE = 8.0  # Alignment error in 8-bit channel units.
+
+
+@dataclass
+class MouthFrames:
+    # Like Mouth.box, this box is relative to the alpha-trimmed portrait.
+    box: tuple[int, int, int, int]
+    patches: list[Image.Image]
+    scores: list[float]
+
+    def pose(self, image, level):
+        posed = image.copy()
+        posed.paste(self.patches[level], self.box[:2])
+        return posed
+
+
+def _signature(src):
+    return src.size, src.mode, src.getexif().get(274, 1)
+
+
+def _frame_regions(image, point):
+    x, y, width = point
+    cx, cy, w = x * image.width, y * image.height, width * image.width
+    rx, ry = (factor * w for factor in FRAME_RADII)
+
+    def clipped_box(scale):
+        return (max(0, math.floor(cx-rx*scale)), max(0, math.floor(cy-ry*scale)),
+                min(image.width, math.ceil(cx+rx*scale)), min(image.height, math.ceil(cy+ry*scale)))
+
+    # Pixel centers in the oriented source image, including transparent margins.
+    l, t, r, b = outer = clipped_box(RING_SCALE)
+    ys, xs = np.ogrid[t:b, l:r]
+    radius = np.sqrt(((xs+.5-cx)/rx)**2 + ((ys+.5-cy)/ry)**2)
+    ring = Image.fromarray((radius > 1) & (radius <= RING_SCALE)).convert('L')
+    if not ring.getbbox():
+        raise ValueError('Mouth frame alignment ring falls outside the portrait')
+    left, top, right, bottom = patch = clipped_box(1)
+    radius = radius[top-t:bottom-t, left-l:right-l]
+    # The inner 75% is opaque. Smoothstep feathers to zero at the ellipse boundary.
+    u = np.clip((1-radius)/.25, 0, 1)
+    mask = Image.fromarray(np.rint(255*u*u*(3-2*u)).astype('uint8'))
+    return outer, ring, patch, mask
+
+
+def _read_mouth_frames(paths, signature, image, bounds, point, speaker):
+    outer, ring, box, mask = _frame_regions(image, point)
+    reference = image.crop(outer).convert('RGBa')
+    original = image.crop(box)
+    patches, scores, issues = [], [], []
+    for index, path in enumerate(paths):
+        where = dict(voice=speaker, index=index)
+        label = f'mouth_frames.{speaker}[{index}]'
+        try:
+            with Image.open(path) as src:
+                actual = _signature(src)
+                if actual != signature:
+                    issues.append(problem('mouth_frame_size',
+                        f'{label}: size, mode and orientation {actual} must match {signature}', **where))
+                    continue
+                frame = ImageOps.exif_transpose(src).convert('RGBA')
+        except (OSError, ValueError, Image.DecompressionBombError) as exc:
+            issues.append(problem('invalid_image', f'{label}: {exc}', **where))
+            continue
+        delta = ImageChops.difference(reference, frame.crop(outer).convert('RGBa'))
+        red, green, blue, alpha = ImageStat.Stat(delta, ring).mean
+        score = max((red + green + blue) / 3, alpha)
+        if score > MAX_RING_MAE:
+            issues.append(problem('mouth_frame_misaligned',
+                f'{label}: ring MAE {score:.3f} exceeds {MAX_RING_MAE:g}', value=score, **where))
+            continue
+        patch = Image.composite(frame.crop(box), original, mask)
+        patch.putalpha(original.getchannel('A'))
+        patches.append(patch)
+        scores.append(score)
+    if issues:
+        raise Problems(issues)
+    l, t, r, b = box
+    return MouthFrames((l-bounds[0], t-bounds[1], r-bounds[0], b-bounds[1]), patches, scores)
+
+
+def read_portrait(path, point=None, speaker=None, frames=None):
+    try:
+        with Image.open(path) as src:
+            signature = _signature(src)
+            image = ImageOps.exif_transpose(src).convert('RGBA')
+    except (OSError, ValueError, Image.DecompressionBombError) as exc:
+        raise ValueError(f'Cannot decode portrait {path}: {exc}') from exc
+    bounds = image.getbbox()
+    if bounds is None:
+        raise ValueError(f'Cannot use portrait {path}: portrait is fully transparent')
+    mouth = Mouth.locate(image, bounds, point, speaker) if point is not None else None
+    if frames is not None:
+        if mouth is None:
+            raise ValueError(f'mouth_frames.{speaker} requires mouth_motion.{speaker}')
+        mouth = _read_mouth_frames(frames, signature, image, bounds, point, speaker)
+    return image, bounds, mouth
 
 
 def mouth_level(rms, threshold):
