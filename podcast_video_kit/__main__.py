@@ -18,6 +18,7 @@ from zipfile import BadZipFile
 
 from .config import load_config
 from .problems import Problems, problem
+from .script_captions import sentence_plan, turn_listing
 from .episode import (_match_alignment, character_start_times, check_script_length, concept_scenes, plan_word_alignment,
                       prepare_word_timings, script, srt)
 
@@ -106,7 +107,10 @@ def _render_window(args, duration, turns=None):
         first, last = args.preview_turns
         if last > len(turns):
             raise ValueError(f'preview_turns ends after the last turn ({len(turns)})')
-        start, end = Fraction(str(turns[first-1]['start'])), Fraction(str(turns[last-1]['end']))
+        selected = [t for t in turns[first-1:last] if t['start'] is not None]
+        if not selected:
+            raise ValueError('preview_turns contains no recorded turn')
+        start, end = Fraction(str(selected[0]['start'])), Fraction(str(selected[-1]['end']))
         return 0, math.ceil((end-start)*FPS), start, end
     total = math.ceil(duration * FPS)
     first, last = 0, total
@@ -152,9 +156,11 @@ def make_video(args, directory, config, turns, cues, scenes, duration, font, unm
     length = float(end-offset)
     if shot_renderer is None:
         renderer = Renderer(args.portrait_a, args.portrait_b, font,
-                            config.get('title', 'Podcast'), turns, cues, scenes, fps=FPS,
+                            config.get('title', 'Podcast'), [t for t in turns if t['start'] is not None],
+                            cues, scenes, fps=FPS,
                             unmatched_words=unmatched_words, mouth_motion=config.get('mouth_motion'),
-                            frame_window=range(first, last) if preview else None, time_origin=origin)
+                            frame_window=range(first, last) if preview else None, time_origin=origin,
+                            caption_lines=2 if args.caption_text == 'script' else None)
     audio = directory / 'audio.m4a'
     pcm = directory / 'analysis.wav'
     # Full mode never cuts, stretches, adds silence or resamples the delivery audio deliberately.
@@ -230,17 +236,20 @@ def build(args, cfg):
     from .shot_layout import CUE_LIMIT
     words, estimates, (aligned, weak, coverage, token_matches, cues) = plan_word_alignment(
         turns, transcript, float(duration), prepared, frame_rate=FPS, cue_limit=CUE_LIMIT if shot_mode else 54,
-        match_data=match_data)
-    (out / 'turns.txt').write_text(''.join(
-        f"{i}\t{t['speaker']}\t{t['start']:.6f}\t{t['end']:.6f}\t{' '.join(t['text'].splitlines())}\n"
-        for i, t in enumerate(aligned, 1)), encoding='utf-8')
+        match_data=match_data, caption_mode=args.caption_text if shot_mode or args.caption_text == 'script' else 'legacy')
+    projection = sentence_plan(turns, words, match_data)
+    sentences = projection.sentences
+    unspoken = [s for s in sentences if not s['spoken']]
+    print(f'Unspoken sentences: {len(unspoken)} of {len(sentences)}; see plan.json and turns.txt.', file=sys.stderr)
+    (out / 'turns.txt').write_text(turn_listing(aligned, sentences), encoding='utf-8')
     scenes = concept_scenes(cfg, aligned)
     plan = dict(duration=float(duration), script_character_coverage=coverage,
                 low_coverage_turns=weak, turns=aligned, unlabeled_paragraphs=notes,
-                captions=cues, scenes=scenes)
+                captions=cues, scenes=scenes, caption_text=args.caption_text, sentences=sentences,
+                unspoken_sentences=unspoken, interpolated_words=projection.interpolated if args.caption_text == 'script' else [])
     if shot_mode:
         from .shots import evaluate_shots, locate_problems, resolve_shots, states
-        plan['shots'] = resolve_shots(cfg['shots'], aligned, character_start_times(words, match_data), issues)
+        plan['shots'] = resolve_shots(cfg['shots'], aligned, character_start_times(words, match_data), issues, unspoken)
         plan['snippet_outputs'] = evaluate_shots(cfg, issues)
         locate_problems(issues, plan['shots'])
     if estimates:
@@ -256,6 +265,8 @@ def build(args, cfg):
     if not args.plan_only:
         unmatched_words = [dict(start=start, end=end)
                            for (start, end, _), count in zip(words, token_matches) if count == 0]
+        if args.caption_text == 'script':
+            unmatched_words = [dict(start=w.start, end=w.end) for w in projection.extras]
         extra = ()
         if shot_mode:
             from .shot_render import ShotRenderer

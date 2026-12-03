@@ -13,7 +13,7 @@ _REQUIRED_PATHS = ('script', 'narration', 'portrait_a', 'portrait_b', 'output')
 _OPTIONAL_PATHS = ('words_json', 'whisper_model', 'font', 'code_font', 'studio_wide')
 _PRESENTATION = ('title', 'scenes', 'mouth_motion', 'shots', 'snippets', 'data', 'hosts')
 _KEYS = frozenset(_REQUIRED_PATHS + _OPTIONAL_PATHS + _PRESENTATION + (
-    'section', 'language', 'timing_mode', 'preview', 'preview_start', 'plan_only', 'preview_turns', 'storyboard', 'show',
+    'section', 'language', 'timing_mode', 'preview', 'preview_start', 'plan_only', 'preview_turns', 'storyboard', 'show', 'caption_text',
 ))
 
 
@@ -133,6 +133,8 @@ def load_config(path: Path, *, diagnostics=None):
     timing_mode = data.get('timing_mode', 'repair')
     require(timing_mode in ('repair', 'strict'), 'timing_mode must be "repair" or "strict"')
 
+    caption_text = data.get('caption_text', 'script' if 'shots' in data else 'asr')
+    require(caption_text in ('script', 'asr'), 'caption_text must be "script" or "asr"')
     plan_only = data.get('plan_only', False)
     storyboard = data.get('storyboard', False)
     require(type(plan_only) is bool, 'plan_only must be true or false')
@@ -180,4 +182,4 @@ def load_config(path: Path, *, diagnostics=None):
     elif issues:
         raise Problems(issues, paths['output'] if 'shots' in data or 'show' in data else None)
     return (Namespace(**paths, **seconds, section=section, language=language, repair_zero_duration=timing_mode == 'repair',
-                      plan_only=plan_only, storyboard=storyboard, preview_turns=preview_turns), cfg)
+                      caption_text=caption_text, plan_only=plan_only, storyboard=storyboard, preview_turns=preview_turns), cfg)

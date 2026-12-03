@@ -191,8 +191,19 @@ def inspectable_config(cfg, issues):
     return cfg
 
 
-def resolve_shots(shots, turns, times, issues):
+def resolve_shots(shots, turns, times, issues, unspoken=()):
     offsets = list(accumulate((len(normalized(t['text'])) for t in turns), initial=0))
+    omitted = {}
+    if unspoken:
+        # A phrase spanning an omission can still use its spoken portion.
+        # Discard incidental audio hits inside the omitted text for every anchor.
+        times = times.copy()
+        for s in unspoken:
+            n, lo, hi = s['turn'], s['raw_start'], s['raw_end']
+            omitted.setdefault(n, []).append((lo, hi))
+            base = offsets[n-1] + len(normalized(turns[n-1]['text'][:lo]))
+            length = len(normalized(s['text']))
+            times[base:base+length] = [None]*length
     last_turn, last_offset, last_time = 0, 0, 0
     result = []
     for i, shot in enumerate(shots, 1):
@@ -221,12 +232,19 @@ def resolve_shots(shots, turns, times, issues):
                     code = 'anchor_order' if phrase in text else 'anchor_not_found'
                     issues.append(problem(code, f'Cannot place {phrase!r} in turn {n}', **where))
                     continue
+                if any(lo <= pos and pos+len(phrase) <= hi for lo, hi in omitted.get(n, ())):
+                    issues.append(problem('anchor_in_unspoken_sentence',
+                                          f'The sentence containing {phrase!r} is not in the recording', **where))
+                    continue
                 start = offsets[n-1] + len(normalized(text[:pos]))
                 span = times[start:min(offsets[n], start + len(normalized(phrase)))]
                 time = next((t for t in span if t is not None), None)
                 if time is None:
                     issues.append(problem('anchor_unmatched_audio', f'No aligned audio for {phrase!r}', **where))
                     continue
+            if time is None:
+                issues.append(problem('anchor_unmatched_audio', f'Turn {n} has no recorded start', **where))
+                continue
             if time < last_time or n < last_turn:
                 issues.append(problem('anchor_order', 'Anchor precedes previous anchor', time=time, **where))
                 continue

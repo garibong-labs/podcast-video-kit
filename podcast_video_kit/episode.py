@@ -383,13 +383,14 @@ def prepare_word_timings(transcript, duration, *, repair=False, frame_rate=None)
     return read_words(repaired, duration), estimates, placements
 
 
-def plan_word_alignment(turns, transcript, duration, prepared, *, frame_rate=None, cue_limit=54, match_data=None):
+def plan_word_alignment(turns, transcript, duration, prepared, *, frame_rate=None, cue_limit=54,
+                        match_data=None, caption_mode='legacy'):
     """Align and caption validated words, refining bounded repairs for the frame grid."""
     words, estimates, placements = prepared
     if match_data is None:
         match_data = _match_alignment(turns, words)
 
-    plan = _caption_plan(turns, words, match_data, cue_limit)
+    plan = _caption_plan(turns, words, match_data, cue_limit, caption_mode)
     if not frame_rate or not placements:
         return words, estimates, plan
     missing = _invisible_cues(plan[-1], frame_rate)
@@ -414,7 +415,7 @@ def plan_word_alignment(turns, transcript, duration, prepared, *, frame_rate=Non
             dict(start=start, end=stop, word=text)
             for (_, _, _, start, stop), (_, _, text) in zip(tokens[a:b], local_words)]}]}
         candidate = _retry_region(local_turns, local_transcript, duration, local_matches,
-                                  local_words, frame_rate, cue_limit)
+                                  local_words, frame_rate, cue_limit, caption_mode)
         if candidate is not None:
             result[a:b], local_records = candidate
             for row in local_records:
@@ -422,15 +423,32 @@ def plan_word_alignment(turns, transcript, duration, prepared, *, frame_rate=Non
             amended[(a, b)] = local_records
     if not amended:
         return words, estimates, plan
-    final_plan = _caption_plan(turns, result, match_data, cue_limit)
+    final_plan = _caption_plan(turns, result, match_data, cue_limit, caption_mode)
     if not _improves_visibility(missing, _invisible_cues(final_plan[-1], frame_rate)):
         return words, estimates, plan
     return result, _merge_repair_records(tokens, estimates, amended), final_plan
 
 
-def _caption_plan(turns, words, match_data, cue_limit=54):
-    aligned, weak, coverage, matches = _timed_alignment(turns, words, match_data)
-    return aligned, weak, coverage, matches, captions(aligned, words, matches, cue_limit)
+def _caption_plan(turns, words, match_data, cue_limit=54, caption_mode='legacy'):
+    from .script_captions import sentence_plan, group_captions, asr_captions
+    aligned, weak, coverage, matches = _timed_alignment(turns, words, match_data, allow_missing=True)
+    if caption_mode == 'legacy':
+        timed = [t for t in aligned if t['start'] is not None]
+        return aligned, weak, coverage, matches, captions(timed, words, matches, cue_limit)
+    projection = sentence_plan(turns, words, match_data)
+    for t in aligned:
+        t['start'] = t['end'] = None
+    for sentence in projection.sentences:
+        if sentence['spoken']:
+            t = aligned[sentence['turn']-1]
+            if t['start'] is None:
+                t['start'] = sentence['start']
+            t['end'] = sentence['end']
+    if caption_mode == 'script':
+        cues = group_captions(projection.words, cue_limit)
+    else:
+        cues = asr_captions([t for t in aligned if t['start'] is not None], words, matches, cue_limit)
+    return aligned, weak, coverage, matches, cues
 
 
 def _invisible_cues(cues, fps):
@@ -487,9 +505,9 @@ def _repair_regions(turns, tokens, match_data):
         a, left_turn = b, t
 
 
-def _retry_region(turns, transcript, duration, match_data, words, fps, cue_limit=54):
+def _retry_region(turns, transcript, duration, match_data, words, fps, cue_limit=54, caption_mode='legacy'):
     """Search a bounded set of joint schedules without re-reading other regions."""
-    before = _invisible_cues(_caption_plan(turns, words, match_data, cue_limit)[-1], fps)
+    before = _invisible_cues(_caption_plan(turns, words, match_data, cue_limit, caption_mode)[-1], fps)
     if not before:
         return None
     placements = {}
@@ -516,7 +534,7 @@ def _retry_region(turns, transcript, duration, match_data, words, fps, cue_limit
         try:
             transcript_copy, records = _repair_words(transcript, duration, fps, candidate_overrides, {})
             candidate_words = read_words(transcript_copy, duration)
-            after = _invisible_cues(_caption_plan(turns, candidate_words, match_data, cue_limit)[-1], fps)
+            after = _invisible_cues(_caption_plan(turns, candidate_words, match_data, cue_limit, caption_mode)[-1], fps)
         except ValueError:
             continue
         if _improves_visibility(before, after):
@@ -733,7 +751,7 @@ def character_start_times(words, match_data):
     return [times[matches[i]][0] if i in matches else None for i in range(sum(map(len, parts)))]
 
 
-def _timed_alignment(turns, words, match_data):
+def _timed_alignment(turns, words, match_data, *, allow_missing=False):
     # Character positions interpolate within ASR words; they are not phoneme times.
     parts, asr_parts, matches = match_data
     script_length = sum(map(len, parts))
@@ -748,7 +766,8 @@ def _timed_alignment(turns, words, match_data):
             issues.append(index)
         aligned.append(dict(turn, coverage=ratio, start=times[hits[0]][0] if hits else None,
                             end=times[hits[-1]][1] if hits else None))
-    if not matches or len(matches)/script_length < .50 or any(t['start'] is None for t in aligned):
+    if (not matches or len(matches)/script_length < .50
+            or not allow_missing and any(t['start'] is None for t in aligned)):
         failing = ', '.join(str(i+1) for i,t in enumerate(aligned) if t['start'] is None)
         raise ValueError('Script and recording could not be reliably aligned. Check section and recording.'
                          + (f' No matches for turns: {failing}.' if failing else ''))
@@ -805,7 +824,10 @@ def concept_scenes(config, turns):
         title, body = item['title'], item['body']
         if not isinstance(title, str) or not title.strip() or not isinstance(body, str) or not body.strip():
             raise ValueError('Concept scenes require a nonempty title and body')
-        start, end = turns[i-1]['start'], turns[j-1]['end']
+        timed = [t for t in turns[i-1:j] if t['start'] is not None]
+        if not timed:
+            raise ValueError('Concept scene contains no recorded turn')
+        start, end = timed[0]['start'], timed[-1]['end']
         seconds = end - start
         if seconds < 2 and not math.isclose(seconds, 2, rel_tol=0, abs_tol=1e-12):
             raise ValueError('Choose at least 2 seconds of dialogue for each concept scene')

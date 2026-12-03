@@ -1,0 +1,212 @@
+"""Project reviewed script sentences and display words onto the existing ASR alignment."""
+from bisect import bisect_right
+from dataclasses import dataclass
+import re
+
+from .episode import _asr_character_spans, _caption_speaker, normalized
+
+
+# Missing sentences can have incidental matches. Code read aloud can match poorly
+# even when spoken. One quarter falls between these two observed coverage groups.
+UNSPOKEN_SENTENCE_COVERAGE = .25
+SENTENCE_BREAK = re.compile(r'(?<=[.!?])\s+')
+DISPLAY_WORD = re.compile(r'\S+')
+
+
+@dataclass
+class DisplayWord:
+    text: str
+    separator: str
+    speaker: str
+    start: float | None
+    end: float | None
+    sentence_end: bool = False
+
+
+@dataclass
+class SentencePlan:
+    sentences: list[dict]
+    interpolated: list[dict]
+    words: list[DisplayWord]
+    extras: list[DisplayWord]
+
+
+def sentence_ranges(text):
+    start = 0
+    for boundary in SENTENCE_BREAK.finditer(text):
+        yield start, boundary.start()
+        start = boundary.end()
+    if start < len(text):
+        yield start, len(text)
+
+
+def _interpolate(words, sentence, left, right):
+    """Evenly divide the gap between timed neighbours, pinning open ends to the only neighbour."""
+    records = []
+    i = 0
+    while i < len(words):
+        if words[i].start is not None:
+            i += 1
+            continue
+        j = i + 1
+        while j < len(words) and words[j].start is None:
+            j += 1
+        start = words[i-1].end if i else left
+        end = words[j].start if j < len(words) else right
+        for k in range(i, j):
+            word = words[k]
+            word.start = start + (end-start)*(k-i)/(j-i)
+            word.end = end if k+1 == j else start + (end-start)*(k-i+1)/(j-i)
+            records.append(dict(turn=sentence['turn'], sentence=sentence['index'], word=k+1,
+                                text=word.text, start=word.start, end=word.end))
+        i = j
+    return records
+
+
+def sentence_plan(turns, words, match_data):
+    """Use the same normalized character matches and final repaired word times as shot anchors."""
+    parts, asr_parts, matches = match_data
+    times = _asr_character_spans(words, asr_parts)
+    token_at = [i for i, part in enumerate(asr_parts) for _ in part]
+    matched_tokens = {token_at[audio] for audio in matches.values()}
+    replacements = set()
+
+    def adjacent_edge(token, direction, boundary, missing_chars):
+        # An unmatched prefix/suffix can be spoken as several ASR tokens. Stop
+        # at another alignment anchor, an already attributed token, or a pause.
+        neighbour = token + direction
+        for _ in range(missing_chars):
+            if not 0 <= neighbour < len(words) or neighbour in matched_tokens or neighbour in replacements:
+                break
+            before, after = sorted((token, neighbour))
+            if words[before][2].rstrip().endswith(('.', '!', '?')) and words[after][2][:1].isspace():
+                break
+            a, b, _ = words[neighbour]
+            gap = a - words[token][1] if direction > 0 else words[token][0] - b
+            if gap > .6:
+                break
+            replacements.add(neighbour)
+            boundary = b if direction > 0 else a
+            token = neighbour
+            neighbour += direction
+        return boundary
+
+    sentences, display, interpolated = [], [], []
+    cursor = 0
+    for n, (turn, part) in enumerate(zip(turns, parts), 1):
+        pos = cursor
+        for index, (lo, hi) in enumerate(sentence_ranges(turn['text']), 1):
+            text = turn['text'][lo:hi]
+            tokens = []
+            first_char = pos
+            char_hits = []
+            previous = 0
+            for token in DISPLAY_WORD.finditer(text):
+                size = len(normalized(token[0]))
+                hits = [(k, matches[k]) for k in range(pos, pos+size) if k in matches]
+                pos += size
+                char_hits.extend((k, token_at[audio]) for k, audio in hits)
+                start = times[hits[0][1]][0] if hits else None
+                end = times[hits[-1][1]][1] if hits else None
+                separator = text[previous:token.start()] if tokens else ' '
+                tokens.append(DisplayWord(token[0], separator, turn['speaker'], start, end))
+                previous = token.end()
+            length = pos - first_char
+            coverage = len(char_hits) / length if length else 0.
+            spoken = coverage >= UNSPOKEN_SENTENCE_COVERAGE
+            timed = [w for w in tokens if w.start is not None]
+            sentence = dict(turn=n, index=index, text=text, raw_start=lo, raw_end=hi,
+                            coverage=coverage, spoken=spoken, start=timed[0].start if spoken else None,
+                            end=timed[-1].end if spoken else None)
+            sentences.append(sentence)
+            if spoken:
+                # A gap on both sides of the alignment represents a substitution
+                # (often code read aloud). A gap only on the ASR side is extra speech.
+                for (left_char, left_token), (right_char, right_token) in zip(char_hits, char_hits[1:]):
+                    if right_char > left_char + 1:
+                        replacements.update(range(left_token + 1, right_token))
+                left, right = sentence['start'], sentence['end']
+                if char_hits[0][0] > first_char:
+                    left = adjacent_edge(char_hits[0][1], -1, left, char_hits[0][0]-first_char)
+                if char_hits[-1][0] < pos-1:
+                    right = adjacent_edge(char_hits[-1][1], 1, right, pos-1-char_hits[-1][0])
+                interpolated.extend(_interpolate(tokens, sentence, left, right))
+                sentence['start'], sentence['end'] = tokens[0].start, tokens[-1].end
+                tokens[-1].sentence_end = True
+                display.extend(tokens)
+        cursor += len(part)
+    # An ASR word consumed by a matched or interpolated script word already
+    # has reviewed display text. Keep independent ASR words in timing order.
+    ends = [w.end for w in display]
+    extras = []
+    for token, (start, end, raw) in enumerate(words):
+        if token in replacements:
+            continue
+        i = bisect_right(ends, start)
+        if i < len(display) and display[i].start < end:
+            continue
+        extras.append(_asr_word(words, token, ''))
+    ordered = sorted([*display, *extras], key=lambda w: (w.start, w.end))
+    return SentencePlan(sentences, interpolated, ordered, extras)
+
+
+def _asr_word(words, index, speaker):
+    start, end, raw = words[index]
+    separator = raw[:len(raw)-len(raw.lstrip())]
+    if index:
+        previous = words[index-1][2]
+        separator = previous[len(previous.rstrip()):] + separator
+    text = raw.strip()
+    boundary = (index+1 == len(words) or raw[-1:].isspace() or words[index+1][2][:1].isspace())
+    return DisplayWord(text, separator, speaker, start, end, boundary and text.endswith(('.', '?', '!')))
+
+
+def asr_captions(turns, words, matches, limit):
+    starts = [t['start'] for t in turns]
+    display = []
+    for i, (a, b, _) in enumerate(words):
+        speaker = _caption_speaker(turns, starts, a, b) if matches[i] != 0 else ''
+        display.append(_asr_word(words, i, speaker))
+    return group_captions(display, limit)
+
+
+def group_captions(words, limit):
+    """Choose the last complete sentence, then clause, in each admissible window."""
+    cues = []
+    i = 0
+    while i < len(words):
+        first = words[i]
+        length = len(first.text)
+        j = i + 1
+        while j < len(words):
+            word = words[j]
+            length += len(word.separator) + len(word.text)
+            if (word.speaker != first.speaker or length > limit or word.start-words[j-1].end > .6
+                    or word.end-first.start > 5):
+                break
+            j += 1
+        # A zero-time leading/trailing estimate belongs with audible words
+        # whenever possible, even when it falls on a punctuation boundary.
+        def last_break(predicate):
+            return next((k+1 for k in range(j-1, i-1, -1)
+                         if words[k].end > first.start and predicate(words[k])), None)
+        stop = last_break(lambda w: w.sentence_end) or last_break(lambda w: w.text.endswith((',', ';'))) or j
+        text = first.text + ''.join(w.separator+w.text for w in words[i+1:stop])
+        cues.append(dict(start=first.start, end=words[stop-1].end, speaker=first.speaker, text=text))
+        i = stop
+    return cues
+
+
+def turn_listing(turns, sentences):
+    marked = [[] for _ in turns]
+    for s in sentences:
+        if not s['spoken']:
+            marked[s['turn']-1].append(s)
+    lines = []
+    for i, (turn, missing) in enumerate(zip(turns, marked), 1):
+        text = turn['text']
+        for s in reversed(missing):
+            text = text[:s['raw_start']] + '[not in recording: ' + s['text'] + ']' + text[s['raw_end']:]
+        start, end = (f'{turn[k]:.6f}' if turn[k] is not None else '-' for k in ('start', 'end'))
+        lines.append(f"{i}\t{turn['speaker']}\t{start}\t{end}\t{' '.join(text.splitlines())}\n")
+    return ''.join(lines)

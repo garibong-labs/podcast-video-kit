@@ -211,8 +211,8 @@ class EpisodeFixture(unittest.TestCase):
         cache['segments'][0]['words'][-1]['word'] += 'q'*250
         (self.root/'cache.json').write_text(json.dumps(cache))
         cfg = [shot('values', name='seed', data='seed')]
-        self.run_cli(storyboard=True, preview_turns=[1,1], output='first', shots=cfg)
-        folder = self.run_cli(1, storyboard=True, output='second', shots=cfg)
+        self.run_cli(storyboard=True, preview_turns=[1,1], output='first', shots=cfg, caption_text='asr')
+        folder = self.run_cli(1, storyboard=True, output='second', shots=cfg, caption_text='asr')
         self.assertIn('caption_overflow', {p['code'] for p in json.loads((folder/'problems.json').read_text())})
 
     def test_visible_future_cards_only_and_exact_storyboard_states(self):
@@ -244,7 +244,7 @@ class EpisodeFixture(unittest.TestCase):
         underlined = draw(code, highlight=[2], token='append')
         self.assertIsNotNone(ImageChops.difference(highlighted,underlined).getbbox())
         caption = draw(code, highlight=[2], reveal_caption=True)
-        self.assertIsNotNone(ImageChops.difference(highlighted,caption).crop((40,415,1240,500)).getbbox())
+        self.assertIsNotNone(ImageChops.difference(highlighted,caption).getbbox())
         compared = draw(dict(type='code_compare', left='first', right='second', titles=['a','b']),
                         mark_same=True, mark_diff=True)
         colors = {rgb for _,rgb in compared.getcolors(compared.width*compared.height)}
@@ -262,7 +262,7 @@ class EpisodeFixture(unittest.TestCase):
         self.assertIsNone(ImageChops.difference(draw(trace, **swap, display_note='A'),
                                                 draw(trace, **swap, display_note='B')).getbbox())
 
-    def test_optional_studio_and_gradient_fallback(self):
+    def test_optional_studio_and_full_frame_fallback(self):
         from podcast_video_kit.shot_render import Hosts
         self.config.write_text(json.dumps(self.cfg))
         args, cfg = load_config(self.config)
@@ -270,9 +270,10 @@ class EpisodeFixture(unittest.TestCase):
         issues = []
         hosts = Hosts(args,cfg,issues)
         left, right = hosts.draw(None,'A',0), hosts.draw(None,'B',0)
-        self.assertEqual(left.getpixel((320,200)), (84,124,163))
-        self.assertEqual(right.getpixel((960,200)), (172,85,85))
-        self.assertEqual(left.getpixel((0,0)), layout.GRADIENT_TOP)
+        self.assertEqual(left.getpixel((320,200)), (172,85,85))
+        self.assertEqual(right.getpixel((960,200)), (84,124,163))
+        self.assertEqual(left.getpixel((0,0)), (172,85,85))
+        self.assertEqual(hosts.background.getpixel((640,360)), (37,55,73))
         studio = Image.new('RGB', (128,72), (200,100,80))
         args.studio_wide = self.root/'studio.png'
         studio.save(args.studio_wide)
@@ -280,6 +281,72 @@ class EpisodeFixture(unittest.TestCase):
         self.assertEqual(issues, [])
         self.assertEqual(hosts.draw(None,'B',0).getpixel((10,10)), (200,100,80))
         self.assertEqual(hosts.background.getpixel((10,10)), (90,45,36))
+
+    def test_material_content_is_centered_for_each_visual_and_step(self):
+        cfg = dict(self.cfg, snippets={'one':'x = 1','two':'y = 2','expr':'sum(seed)'})
+        material = layout.Material(self.root/'font.ttf', self.root/'font.ttf', cfg, {'expr':7})
+        for visual, actions in [
+            (dict(type='code', snippet='one'), {}),
+            (dict(type='code', snippet='one', caption='result'), {'reveal_caption':True,'highlight':[1]}),
+            (dict(type='code_compare', left='one', right='two', titles=['L','R']), {'mark_diff':True}),
+            (dict(type='values', name='Seeds', data='seed'), {}),
+            (dict(type='trace', snippet='expr', input='seed'), {}),
+            (dict(type='trace', snippet='expr', input='seed'), {'reveal_output':True}),
+        ]:
+            with self.subTest(visual=visual, actions=actions):
+                layer = material.layer(dict(visual=visual, actions=actions))
+                _, top, _, bottom = ImageChops.difference(layer,Image.new('RGB',layout.SIZE,layout.PAPER)).getbbox()
+                self.assertLessEqual(abs((top-layout.CARD[1])-(layout.CARD[3]-bottom)),1)
+                self.assertIsNone(layout.occlusion(layer))
+
+    def test_speaker_cut_holds_last_heard_voice_in_gaps_and_uses_wide_caption(self):
+        self.cfg['mouth_motion'] = {'A':[.5,.53,.25]}
+        self.config.write_text(json.dumps(self.cfg))
+        args, cfg = load_config(self.config)
+        args.output.mkdir()
+        turns = [dict(start=.2,end=.45,speaker='A'),dict(start=.6,end=.9,speaker='B')]
+        gaps = [dict(start=.6,end=.65)]
+        cues = [dict(start=0,end=1,speaker='A',text='A short caption.')]
+        issues = []
+        r = ShotRenderer(args, cfg, args.font, turns, cues, gaps, states([],1), {}, (0,1), issues)
+        self.assertEqual(issues, [])
+        for t, color in [(0,(84,124,163)),(.2,(172,85,85)),(.5,(172,85,85)),
+                         (.62,(172,85,85)),(.65,(84,124,163)),(.95,(84,124,163))]:
+            frame = r.at(t,.3)
+            self.assertEqual(frame.getpixel((0,0)),color)
+            self.assertEqual(frame.getpixel((150,550)),color)
+            self.assertNotEqual(frame.getpixel((180,620)),color)
+        self.assertIsNotNone(ImageChops.difference(r.at(.3,.3),r.at(.3,0)).getbbox())
+        self.assertIsNone(ImageChops.difference(r.at(.5,.3),r.at(.5,0)).getbbox())
+        # Nonsequential frame requests must select the same camera.
+        self.assertEqual(r.at(.62).getpixel((1279,719)), (172,85,85))
+        self.assertEqual(set(r.caption_text), {(0,layout.HOST_CAPTION)})
+
+    def test_cli_caption_mode_defaults_override_and_informational_summary(self):
+        self.cfg['shots'] = [shot('hosts')]
+        self.config.write_text(json.dumps(self.cfg | {'caption_text':'typo'}))
+        with self.assertRaisesRegex(ValueError,'caption_text'):
+            load_config(self.config)
+        cache = json.loads((self.root/'cache.json').read_text())
+        cache['segments'][0]['words'][1]['word'] = ' 1'
+        (self.root/'cache.json').write_text(json.dumps(cache))
+        folder = self.run_cli(plan_only=True)
+        plan = json.loads((folder/'plan.json').read_text())
+        self.assertEqual(plan['caption_text'], 'script')
+        self.assertEqual(plan['interpolated_words'][0]['text'], 'one')
+        self.assertIn('Add one now', (folder/'captions.srt').read_text())
+        for name in ('legacy','explicit'):
+            cfg = self.cfg.copy()
+            if name == 'legacy':
+                del cfg['shots']
+            else:
+                cfg['caption_text'] = 'asr'
+            with contextlib.redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(run_episode(self.root,cfg,plan_only=True,output=name),0)
+            self.assertIn('Unspoken sentences: 0 of 2',err.getvalue())
+            self.assertIn('\n1\n', (self.root/name/'captions.srt').read_text())
+            raw_plan = json.loads((self.root/name/'plan.json').read_text())
+            self.assertEqual(raw_plan['captions'][1]['speaker'], '')
 
     def test_invalid_inputs_keep_independent_agent_feedback(self):
         self.cfg.update(snippets=4, hosts={'order':['A','A']}, shots=[

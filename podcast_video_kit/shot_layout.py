@@ -18,11 +18,9 @@ HIGHLIGHT, DIFF, SAME = '#ffe08a', '#f6b98a', '#cfe8c8'
 CENTRES = ((150, 630), (1130, 630))
 DIAMETER, RING, DIM = 250, 8, .70
 CAPTION = (290, 586, 990, 700)
+HOST_CAPTION = (150, 586, 1130, 700)
 CAPTION_SIZE, CAPTION_MIN, CUE_LIMIT = 32, 19, 38
 BLUR, BRIGHTNESS, FADE = 18, .45, .25
-WIDE_SIZE = (552, 480)
-WIDE_TOP, WIDE_RADIUS = 75, 20
-WIDE_FACE_SCALE, WIDE_LOWER_SHIFT = 1.65, .18  # multiples of face diameter
 BOX_W, BOX_H, GAP = 150, 100, 40
 CONTENT_LEFT, CONTENT_RIGHT = 82, 1198
 CODE_TOP, CODE_BOTTOM, CODE_GUTTER = 82, 466, 48
@@ -137,8 +135,8 @@ class Material(TextFitter):
             for i, title in enumerate(titles):
                 self.label(draw, title, CONTENT_LEFT + i*(width+COMPARE_GAP) + width//2, top, width, TITLE_HEIGHT)
             top += TITLE_ADVANCE
-        if actions.get('reveal_caption') and 'caption' in visual:
-            self.label(draw, visual['caption'], SIZE[0]//2, bottom-CODE_TEXT_Y, CONTENT_RIGHT-CONTENT_LEFT, CODE_CAPTION_HEIGHT)
+        caption = visual.get('caption') if actions.get('reveal_caption') else None
+        if caption:
             bottom -= CODE_CAPTION_HEIGHT
         for size in range(CODE_SIZE, CODE_MIN-1, -1):
             font = self.mono(size)
@@ -150,6 +148,9 @@ class Material(TextFitter):
                 break
         else:
             raise ValueError('Code exceeds panel width or height at minimum font size')
+        if caption:
+            caption_y = top + max(map(len, panels))*row_h + CODE_CAPTION_HEIGHT//2
+            self.label(draw, caption, SIZE[0]//2, caption_y, CONTENT_RIGHT-CONTENT_LEFT, CODE_CAPTION_HEIGHT)
         skeletons = [skeleton(lines) for lines in panels] if compare else []
         for p, lines in enumerate(panels):
             x = CONTENT_LEFT + p*(width+COMPARE_GAP)
@@ -234,6 +235,16 @@ class Material(TextFitter):
         else:
             self.values(draw, visual, actions)
         paper = Image.new('RGB', SIZE, PAPER)
+        bounds = ImageChops.difference(layer, paper).getbbox()
+        if bounds:
+            left, top, right, bottom = bounds
+            height = bottom - top
+            if height > CARD[3] - CARD[1]:
+                raise ValueError('Material block exceeds the card height')
+            y = (CARD[1] + CARD[3] - height) // 2
+            centered = paper.copy()
+            centered.paste(layer.crop(bounds), (left, y))
+            layer = centered
         outside = Image.composite(paper, layer, card_mask())
         if ImageChops.difference(outside, paper).getbbox():
             raise ValueError('Drawn pixels exceed the rounded paper card')

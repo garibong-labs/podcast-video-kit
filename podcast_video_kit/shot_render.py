@@ -3,7 +3,7 @@ from bisect import bisect_right
 from io import BytesIO
 from math import ceil
 
-from PIL import Image, ImageChops, ImageDraw, ImageEnhance, ImageFilter, ImageOps
+from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageOps
 
 from . import shot_layout as layout
 from .mouth import Mouth, POSE_COUNT, mouth_level
@@ -22,21 +22,6 @@ def face_box(image, point):
     return tuple(max(0, v) for v in box)
 
 
-def wide_portrait(pose, box):
-    """Show the calibrated host and shoulders even when a portrait contains a listener."""
-    l, t, r, b = box
-    ratio = layout.WIDE_SIZE[0] / layout.WIDE_SIZE[1]
-    width = min((r-l)*layout.WIDE_FACE_SCALE, pose.width, pose.height*ratio)
-    height = width/ratio
-    x = max(0, min(pose.width-width, (l+r-width)/2))
-    y = max(0, min(pose.height-height, (t+b-height)/2 + (b-t)*layout.WIDE_LOWER_SHIFT))
-    panel = pose.resize(layout.WIDE_SIZE, Image.Resampling.LANCZOS, box=(x,y,x+width,y+height))
-    mask = Image.new('L', panel.size)
-    ImageDraw.Draw(mask).rounded_rectangle((0,0,panel.width-1,panel.height-1), layout.WIDE_RADIUS, fill=255)
-    panel.putalpha(ImageChops.multiply(mask, panel.getchannel('A')))
-    return panel
-
-
 def oriented(path):
     with Image.open(path) as src:
         return ImageOps.exif_transpose(src).convert('RGBA')
@@ -52,8 +37,6 @@ class Hosts:
         if args.studio_wide:
             try:
                 self.studio = ImageOps.fit(oriented(args.studio_wide).convert('RGB'), layout.SIZE)
-                self.background = ImageEnhance.Brightness(
-                    self.studio.filter(ImageFilter.GaussianBlur(layout.BLUR))).enhance(layout.BRIGHTNESS)
             except (OSError, ValueError, Image.DecompressionBombError) as exc:
                 issues.append(problem('invalid_image', f'studio_wide: {exc}'))
         d = layout.DIAMETER
@@ -69,6 +52,9 @@ class Hosts:
                 issues.append(problem('invalid_portrait', f'Portrait {speaker}: {exc}'))
         if len(self.wide) == 2:
             check.save(args.output/'hosts-check.png')
+            source = self.studio if self.studio is not None else self.wide[self.order[0]][0]
+            self.background = ImageEnhance.Brightness(
+                source.filter(ImageFilter.GaussianBlur(layout.BLUR))).enhance(layout.BRIGHTNESS)
 
     def prepare(self, speaker, path, face, motion, check, slot):
         image = oriented(path)
@@ -89,7 +75,10 @@ class Hosts:
             matte.paste(tile, mask=tile.getchannel('A'))
             circles.append(matte)
             if self.studio is None:
-                wides.append(wide_portrait(pose, box))
+                cover = ImageOps.fit(pose, layout.SIZE, method=Image.Resampling.LANCZOS)
+                wide = self.background.copy()
+                wide.paste(cover, mask=cover.getchannel('A'))
+                wides.append(wide)
         self.circle[speaker] = circles
         self.wide[speaker] = wides
         self.idle[speaker] = ImageEnhance.Brightness(circles[0]).enhance(layout.DIM)
@@ -107,36 +96,51 @@ class Hosts:
         check.paste(circles[0], (d+46, y), self.mask)
         ImageDraw.Draw(check).text((12, y-20), f'Voice {speaker}   |   landmarks and screen crop', fill='white')
 
-    def draw(self, material, active, level):
-        if material is None and self.studio is not None:
-            return self.studio.copy()
-        frame = self.background.copy() if material is None else material.copy()
-        for slot, speaker in enumerate(self.order):
-            live = speaker == active
-            poses = self.circle[speaker] if material is not None else self.wide[speaker]
-            pose = poses[min(level if live else 0, len(poses)-1)]
-            x, y = layout.CENTRES[slot]
-            if material is None:
-                center = (2*slot+1)*layout.SIZE[0]//4
-                frame.paste(pose, (center-pose.width//2, layout.WIDE_TOP), pose)
-            else:
-                radius = layout.DIAMETER//2
-                if live:
-                    ImageDraw.Draw(frame).ellipse(layout.circle_box((x,y), radius+layout.RING),
-                                                  fill=self.accents[speaker])
-                else:
-                    pose = self.idle[speaker]
-                frame.paste(pose, (x-radius, y-radius), self.mask)
+    def draw(self, material, active, level, recent=None):
+        if material is None:
+            if self.studio is not None:
+                return self.studio.copy()
+            poses = self.wide[active or recent or self.order[0]]
+            return poses[min(level if active else 0, len(poses)-1)].copy()
+        frame = material.copy()
+        radius = layout.DIAMETER//2
+        for speaker, (x, y) in zip(self.order, layout.CENTRES):
+            pose = self.idle[speaker]
+            if speaker == active:
+                poses = self.circle[speaker]
+                pose = poses[min(level, len(poses)-1)]
+                ImageDraw.Draw(frame).ellipse(layout.circle_box((x,y), radius+layout.RING),
+                                              fill=self.accents[speaker])
+            frame.paste(pose, (x-radius, y-radius), self.mask)
         return frame
+
+
+def speaking_intervals(turns, gaps):
+    """Subtract unattributed speech so a cut only occurs once the new voice is heard."""
+    rows = []
+    ends = [g['end'] for g in gaps]
+    for turn in turns:
+        start, end = turn['start'], turn['end']
+        j = bisect_right(ends, start)
+        while j < len(gaps) and gaps[j]['start'] < end:
+            gap = gaps[j]
+            if start < gap['start']:
+                rows.append(dict(turn, start=start, end=gap['start']))
+            start = max(start, gap['end'])
+            j += 1
+        if start < end:
+            rows.append(dict(turn, start=start))
+    return rows
 
 
 class ShotRenderer:
     def __init__(self, args, cfg, font, turns, cues, unmatched, states, outputs, window, issues):
         self.states = states
         self.starts = [s['start'] for s in states]
-        self.turns = _Timeline.build('turns', turns)
+        timed_turns = [dict(t, number=i) for i,t in enumerate(turns, 1) if t['start'] is not None]
+        self.turns = _Timeline.build('turns', timed_turns)
+        self.speaking = _Timeline.build('turns', speaking_intervals(timed_turns, unmatched))
         self.cues = _Timeline.build('cues', cues)
-        self.unmatched = _Timeline.build('unmatched words', unmatched)
         invalid_hosts = any(p['code'] != 'unknown_key' and p.get('field') in ('hosts', 'mouth_motion')
                             for p in issues)
         self.hosts = None if invalid_hosts else Hosts(args, cfg, issues)
@@ -191,22 +195,45 @@ class ShotRenderer:
                 self.cards[i] = image.getvalue()
             except (ValueError, OSError) as exc:
                 issues.append(problem('card_overflow', exc, bbox=layout.CARD, **where))
-        x, y, r, bottom = layout.CAPTION
+        # A cue that crosses a transition may need both layouts. Fit only
+        # widths that will actually appear in this window.
+        regions = []
+        for i, state in enumerate(states):
+            start, end = state['start'], state['end']
+            if args.studio_wide is None and self.is_host(i):
+                wide_end = end
+                if i+1 < len(states) and not self.is_host(i+1):
+                    wide_end = max(start, end-layout.FADE)
+                if start < wide_end:
+                    regions.append(dict(start=start, end=wide_end, box=layout.HOST_CAPTION))
+                start = wide_end
+            if start < end:
+                regions.append(dict(start=start, end=end, box=layout.CAPTION))
+        self.caption_regions = _Timeline.build('caption boxes', regions)
         for i, cue in enumerate(self.cues.rows):
-            if 'font' not in font_errors and a < cue['end'] and cue['start'] < b:
+            start, end = max(a, cue['start']), min(b, cue['end'])
+            if start >= end or 'font' in font_errors:
+                continue
+            j = self.caption_regions.at(start)
+            while j >= 0 and j < len(regions) and regions[j]['start'] < end:
+                box = regions[j]['box']
+                j += 1
+                if (i, box) in self.caption_text:
+                    continue
+                x, y, right, bottom = box
                 try:
-                    self.caption_text[i] = self.material._fit(cue['text'], r-x-2*layout.CAPTION_PAD_X, bottom-y-2*layout.CAPTION_PAD_Y,
+                    self.caption_text[i, box] = self.material._fit(
+                        cue['text'], right-x-2*layout.CAPTION_PAD_X, bottom-y-2*layout.CAPTION_PAD_Y,
                         layout.CAPTION_SIZE, layout.CAPTION_MIN, 'Caption', 2, preserve_spacing=True)
                 except (OSError, ValueError) as exc:
-                    issues.append(problem('caption_overflow', f'Caption {i+1}: {exc}', time=cue['start'],
-                                          bbox=layout.CAPTION))
+                    issues.append(problem('caption_overflow', f'Caption {i+1}: {exc}', time=cue['start'], bbox=box))
 
     def is_host(self, i):
         return self.states[i]['visual']['type'] == 'hosts'
 
-    def view(self, i, active, level):
+    def view(self, i, active, level, recent):
         if self.is_host(i):
-            return self.hosts.draw(None, active, level)
+            return self.hosts.draw(None, active, level, recent)
         if self.last_card[0] != i:
             frame = self.card_base.copy()
             with Image.open(BytesIO(self.cards[i])) as ink:
@@ -217,22 +244,24 @@ class ShotRenderer:
 
     def at(self, time, rms=0):
         i = bisect_right(self.starts, time)-1
-        turn = self.turns.at(time)
-        active = self.turns.rows[turn]['speaker'] if turn >= 0 and self.unmatched.at(time) < 0 else ''
+        last = bisect_right(self.speaking.starts, time)-1
+        recent = self.speaking.rows[last]['speaker'] if last >= 0 else None
+        active = recent if last >= 0 and time < self.speaking.ends[last] else ''
         level = mouth_level(rms, _SILENCE_RMS)
-        frame = self.view(i, active, level)
+        frame = self.view(i, active, level, recent)
         state = self.states[i]
         if i+1 < len(self.states) and self.is_host(i) != self.is_host(i+1):
             fade = min(layout.FADE, state['end']-state['start'])
             mix = 1 - (state['end']-time)/fade
             if mix > 0:
-                frame = Image.blend(frame, self.view(i+1, active, level), mix)
+                frame = Image.blend(frame, self.view(i+1, active, level, recent), mix)
         cue = self.cues.at(time)
         if cue >= 0:
-            x, y, right, bottom = layout.CAPTION
+            box = self.caption_regions.rows[self.caption_regions.at(time)]['box']
+            x, y, right, bottom = box
             draw = ImageDraw.Draw(frame, 'RGBA')
-            draw.rounded_rectangle(layout.CAPTION, layout.CAPTION_RADIUS, fill=layout.CAPTION_FILL)
-            text = self.caption_text[cue]
+            draw.rounded_rectangle(box, layout.CAPTION_RADIUS, fill=layout.CAPTION_FILL)
+            text = self.caption_text[cue, box]
             text.draw(draw, (x+layout.CAPTION_PAD_X, (bottom+y-text.height)//2), layout.CAPTION_INK)
         return frame
 
@@ -248,7 +277,8 @@ class ShotRenderer:
             x, y = (k%cols)*tile_w, (k//cols)*(tile_h+label_h)
             sheet.paste(frame.resize((tile_w,tile_h), Image.Resampling.LANCZOS), (x,y))
             anchor = state['anchor']
-            turn = anchor.get('turn', self.turns.at(time)+1)
+            index = self.turns.at(time)
+            turn = anchor.get('turn', self.turns.rows[index]['number'] if index >= 0 else 0)
             label = f"Shot {state['shot']}  Step {state['step']}  Turn {turn}  Anchor {anchor['time']:.3f}s"
             if time != anchor['time']:
                 label += f"  View {time:.3f}s"

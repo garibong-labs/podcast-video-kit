@@ -44,6 +44,7 @@ import unicodedata
 
 from PIL import Image, ImageChops, ImageDraw, ImageFont, ImageOps
 
+from .problems import Problems, problem
 from .mouth import Mouth, POSE_COUNT, mouth_level, parse_mouth_motion
 
 
@@ -276,7 +277,7 @@ class Renderer(TextFitter):
         self, portrait_a: Path, portrait_b: Path, font_path: Path, title: str,
         turns: list[dict], cues: list[dict], scenes: list[dict], fps: float = 24,
         *, unmatched_words: Iterable[dict] = (), frame_window: range | None = None,
-        mouth_motion: dict | None = None, time_origin: float = 0,
+        mouth_motion: dict | None = None, time_origin: float = 0, caption_lines: int | None = None,
     ) -> None:
         self._time_origin = time_origin
         self._fps = float(fps)
@@ -299,12 +300,20 @@ class Renderer(TextFitter):
             scene_indices = [i for i, time in self._scenes.visible(frame_window, self._fps, time_origin)
                              if self._scene_mix(i, time) > 0]
         self._caption_text = [None] * len(self._cues.rows)
+        caption_problems = []
         for i in caption_indices:
             row, start = self._cues.rows[i], self._cues.starts[i]
-            self._caption_text[i] = self._fit(
-                row["text"], 976 if row["speaker"] else 1104,
-                132, 36, 19, f"caption at {start:g}s", preserve_spacing=True,
-            )
+            try:
+                self._caption_text[i] = self._fit(
+                    row["text"], 976 if row["speaker"] else 1104,
+                    132, 36, 19, f"caption at {start:g}s", max_lines=caption_lines, preserve_spacing=True,
+                )
+            except ValueError as exc:
+                if caption_lines is None:
+                    raise
+                caption_problems.append(problem('caption_overflow', exc, time=start))
+        if caption_problems:
+            raise Problems(caption_problems)
         self._scene_text = [None] * len(self._scenes.rows)
         for i in scene_indices:
             self._scene_text[i] = self._layout_concept(self._scenes.starts[i], self._scenes.rows[i])
