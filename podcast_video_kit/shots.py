@@ -2,6 +2,7 @@
 from itertools import accumulate
 import json
 import re
+import unicodedata
 
 from .episode import normalized
 from .problems import problem
@@ -48,6 +49,7 @@ SCHEMAS = {
     'trace': ({'snippet': string, 'input': string}, {},
               {'reveal_output': flag, 'swap_snippet': string, 'display': string, 'display_note': string}),
     'values': ({'name': string, 'data': string}, {}, {}),
+    'chain': ({'data': string}, {'input': string, 'snippet': string}, {'show': count, 'mark': numbers}),
     'chapter': ({'label': string, 'title': string, 'subtitle': string}, {}, {}),
     'question': ({'number': positive, 'text': string}, {}, {'related': numbers}),
     'definition': ({'term': string, 'text': string}, {}, {'note': string, 'examples': strings}),
@@ -88,6 +90,34 @@ def validate_hosts(cfg, issues):
     if isinstance(accent, dict):
         color = lambda v: isinstance(v, str) and re.fullmatch(r'#[a-fA-F0-9]{6}', v)
         fields(accent, 'hosts.accent', {}, {s: color for s in voices}, issues, where)
+
+
+def validate_chain_step(visual, step, data, issues, where):
+    def row_length(key):
+        name = visual.get(key)
+        row = data.get(name) if isinstance(data, dict) and string(name) else None
+        return len(row) if isinstance(row, list) else None
+
+    length = row_length('data')
+    if count(step.get('show')) and length is not None and step['show'] > length:
+        issues.append(problem('invalid_field', 'show exceeds the number of chain values', **where))
+    if numbers(step.get('mark')):
+        marks = step['mark']
+        length = row_length('input')
+        if 'input' not in visual:
+            issues.append(problem('invalid_field', 'mark requires a chain input', **where))
+        elif len(set(marks)) != len(marks) or (length is not None and any(n > length for n in marks)):
+            issues.append(problem('invalid_field', 'mark needs distinct positions within the input row', **where))
+
+
+def chain_row_error(key, row):
+    if not isinstance(row, list):
+        return f'chain.{key} must reference a list'
+    if key == 'data':
+        if not row:
+            return 'chain.data must contain at least one value'
+        if any(isinstance(v, str) and not normalized(v) for v in row):
+            return 'Chain strings must contain text after normalization'
 
 
 def validate_shots(cfg, issues):
@@ -146,10 +176,16 @@ def validate_shots(cfg, issues):
                     issues.append(problem('unknown_reference', f'{key} references unknown name {name!r}', **context))
                 elif key in ('input', 'data') and not value_ok(library[name]):
                     issues.append(problem('invalid_field', f'{key} {name!r} needs numbers or strings for boxes', **context))
+                elif kind == 'chain' and key in ('input', 'data'):
+                    error = chain_row_error(key, library[name])
+                    if error:
+                        issues.append(problem('invalid_field', error, **context))
                 elif key in ('left', 'right', 'snippet', 'swap_snippet') and not string(library[name]):
                     issues.append(problem('invalid_field', f'{key} {name!r} needs source text', **context))
             if j:
                 cumulative.update(item)
+                if kind == 'chain':
+                    validate_chain_step(visual, item, data, issues, context)
             if 'display' in item and not string(cumulative.get('display_note')):
                 issues.append(problem('invalid_field', 'display requires a display_note', **context))
             if j and kind == 'bullets' and count(item.get('show')) and strings(visual.get('items')):
@@ -260,6 +296,71 @@ def resolve_shots(shots, turns, times, issues, unspoken=()):
                 result[-1]['end'] = row['from']['time']
             result.append(row)
     return result
+
+
+def missing_script_values(text, values):
+    """Check display spellings against one span of spoken text."""
+    text = unicodedata.normalize('NFKC', text)
+    words = normalized(text)
+    tokens = set()
+    for match in re.finditer(r'\d+(?:\.\d+)?', text):
+        start = match.start()
+        before = text[start-1] if start else ''
+        if re.fullmatch(r'[A-Za-z0-9_]', before):
+            continue
+        token = match.group()
+        if before in ('-', '−') and (start < 2 or not re.fullmatch(r'[A-Za-z\d_)\]]', text[start-2])):
+            token = '-' + token
+        tokens.add(token)
+
+    missing = []
+    reported = set()
+    for value in values:
+        spelling = repr(value)
+        present = normalized(value) in words if isinstance(value, str) else spelling in tokens
+        if not present and spelling not in reported:
+            missing.append(value)
+            reported.add(spelling)
+    return missing
+
+
+def check_script_values(cfg, turns, unspoken, issues):
+    shots = cfg['shots']
+    if not isinstance(shots, list):
+        return None
+    chains = [(i, shot) for i, shot in enumerate(shots, 1) if isinstance(shot, dict)
+              and isinstance(shot.get('visual'), dict) and shot['visual'].get('type') == 'chain']
+    if not chains:
+        return None
+    spoken = [turn['text'] for turn in turns]
+    # Sentence offsets refer to the original turn. Remove from the end first.
+    for sentence in reversed(unspoken):
+        i = sentence['turn'] - 1
+        spoken[i] = spoken[i][:sentence['raw_start']] + spoken[i][sentence['raw_end']:]
+
+    checks = []
+    for i, shot in chains:
+        start = shot.get('from')
+        if not isinstance(start, dict) or not positive(start.get('turn')) or start['turn'] > len(turns):
+            continue
+        data = shot['visual'].get('data')
+        library = cfg.get('data')
+        values = library.get(data) if string(data) and isinstance(library, dict) else None
+        if not value_ok(values) or chain_row_error('data', values):
+            continue
+        first = last = start['turn']
+        steps = shot.get('steps', [])
+        for step in steps if isinstance(steps, list) else []:
+            anchor = step.get('at') if isinstance(step, dict) else None
+            if isinstance(anchor, dict) and positive(anchor.get('turn')):
+                last = max(last, anchor['turn'])
+        missing = missing_script_values('\n'.join(spoken[first-1:last]), values)
+        checks.append(dict(shot=i, data=data, turns=[first, last], values=values, missing=missing))
+        for value in missing:
+            issues.append(problem('not_in_script',
+                                  f'Value {value!r} of data {data!r} is not in the spoken script of turns {first}-{last}',
+                                  shot=i, step=0, value=value, turns=[first, last]))
+    return checks
 
 
 def evaluate_shots(cfg, issues):

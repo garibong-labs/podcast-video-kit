@@ -58,9 +58,10 @@ The ellipse and both limits were measured on one pair of portraits. A show in an
        "count": "counts = [len(bin) for bin in bins]\ncounts",
        "first": "heads = [bin[0] for bin in bins]\nheads",
        "third": "[n / 3 for n in sizes]",
-       "halve": "[n / 2 for n in sizes]"
+       "halve": "[n / 2 for n in sizes]",
+       "fold": "from functools import reduce\nreduce(lambda acc, x: acc + x, sizes, 0)"
      },
-     "data": {"bins": [[2, 3], [1, 4, 6]], "sizes": [2, 3]},
+     "data": {"bins": [[2, 3], [1, 4, 6]], "sizes": [2, 3], "running": [0, 2, 5]},
      "shots": []
    }
    ```
@@ -104,16 +105,17 @@ The ellipse and both limits were measured on one pair of portraits. A show in an
 | The CLI (deterministic, tested) | The operating agent (judgment, checked by the CLI) |
 |---|---|
 | Parse the script, align words, resolve phrase anchors to times | Write `shots`, `snippets`, `data` for each episode |
-| Evaluate snippets and produce every displayed value | Choose which phrase triggers which visual change |
+| Computes trace results and checks typed chain values against the spoken script | Choose which phrase triggers which visual change |
 | Lay out cards, code, values, hosts and captions | Measure `hosts.face` and `mouth_motion` once per show |
 | Reject unknown keys, bad anchors, overflow, occlusion, unfit captions | Read problems, inspection images and plans, then fix its own config |
 | Produce inspection outputs (plan, turn list, storyboard, host check) | Decide when a storyboard or preview is good enough to show the user |
-| Encode, preserve audio, verify the output | Never type a displayed value or add screen content absent from the script |
+| Encode, preserve audio, verify the output | Keep all screen content grounded in the spoken script |
 
 ## Authoring rules
 
+- Run only configs you wrote or reviewed. Trace snippets execute on the local machine with your permissions. Worker limits guard against accidental or runaway code. A hostile config can still access your files.
 - Use only the script, narration, word-timestamp cache, show file and portrait paths the user named for the episode. If an input is missing, report the absolute path, file size and modification time of any candidate you found elsewhere. Wait for the user to confirm it before use. Every report must list the absolute paths of the inputs actually used.
-- Never type a displayed result. Copy the script's input data into `data`. Point a values card at that input and let the CLI evaluate trace snippets on it for outputs.
+- Copy the script’s input data into `data`. Use a values card for inputs and a trace for computed results. Use a chain only for intermediate values the script states. Copy each value exactly as the script writes it and anchor its reveal to the phrase that says it. Omit any intermediate value the script skips.
 - Every on-screen claim, label, example and input must come from the script. When the script gives a pattern without data, use a code card with the pattern.
 - Declare every display transform with `display` and `display_note`. The CLI adds the note when the formatted output differs from Python's representation.
 - Skip sentences marked `[not in recording: …]` in `turns.txt`. Choose Korean words beside code as anchors. In these illustrative examples, ASR transcribes `get_score` as “겟 스코어” and `slot:` as “슬롯 콜론”.
@@ -222,17 +224,33 @@ Use Python for evaluated snippets. Supply a flat displayable input and finish th
 }
 ```
 
+### Chain
+
+Use a chain to follow spoken values in order. Each row holds up to six boxes. The opening state shows the optional header and inputs. Each `show` sets how many chain boxes to reveal from the left. Each `mark` highlights the listed input boxes and connects them to the newest visible chain box. Use `[]` to clear the marks.
+
+```json
+{
+  "from": {"turn": 9},
+  "visual": {"type": "chain", "data": "running", "input": "sizes", "snippet": "fold"},
+  "steps": [
+    {"at": {"turn": 9, "phrase": "start at 0"}, "show": 1},
+    {"at": {"turn": 9, "phrase": "reach 2"}, "show": 2, "mark": [1]},
+    {"at": {"turn": 10, "phrase": "finish at 5"}, "show": 3, "mark": [2]}
+  ]
+}
+```
+
 ### Bullets
 
 Provide the title and all items. The opening state reserves their places. Each `show` count reveals the first items up to that count, including zero.
 
 ```json
 {
-  "from": {"turn": 9},
+  "from": {"turn": 11},
   "visual": {"type": "bullets", "title": "Describe a bin", "items": ["Count the objects", "Inspect the first object"]},
   "steps": [
-    {"at": {"turn": 9, "phrase": "first count"}, "show": 1},
-    {"at": {"turn": 9, "phrase": "then inspect"}, "show": 2}
+    {"at": {"turn": 11, "phrase": "first count"}, "show": 1},
+    {"at": {"turn": 11, "phrase": "then inspect"}, "show": 2}
   ]
 }
 ```
@@ -243,7 +261,7 @@ Supply column headings and a string cell per column in every row. Use a table fo
 
 ```json
 {
-  "from": {"turn": 10},
+  "from": {"turn": 12},
   "visual": {"type": "table", "columns": ["Operation", "Question"], "rows": [["Count", "How many objects?"], ["Inspect", "Which object comes first?"]]}
 }
 ```
@@ -267,6 +285,7 @@ Use `shot`, `step` (zero means opening state), `turn`, `phrase`, absolute `time`
 | `anchor_order` | The anchor would precede an earlier one | Check shot order and occurrences of repeated phrases. |
 | `anchor_in_unspoken_sentence` | The recording omits the sentence | Anchor to the spoken introduction or omit that visual. |
 | `anchor_unmatched_audio` | The turn or phrase has no aligned audio | Check the script and cache, then select nearby matched wording. |
+| `not_in_script` | A typed chain value is absent from the spoken text of the shot’s turns | Check the value and turn range against `turns.txt`. Correct the value or range, or remove a value the script never states. Never change the script to make a value pass. |
 | `snippet_error` | Evaluation, timeout, result type or formatting failed | Inspect the named snippet, its input and final expression, and the format spec. |
 | `invalid_window` | Requested turns do not provide a valid recording window | Use existing turns with recorded speech. |
 | `invalid_image` | The optional studio image cannot be decoded | Check its path and local image file. |

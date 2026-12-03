@@ -253,8 +253,11 @@ def build(args, cfg):
                 captions=cues, scenes=scenes, caption_text=args.caption_text, sentences=sentences,
                 unspoken_sentences=unspoken, interpolated_words=projection.interpolated if args.caption_text == 'script' else [])
     if shot_mode:
-        from .shots import evaluate_shots, locate_problems, resolve_shots, states
+        from .shots import check_script_values, evaluate_shots, locate_problems, resolve_shots, states
         plan['shots'] = resolve_shots(cfg['shots'], aligned, character_start_times(words, match_data), issues, unspoken)
+        checks = check_script_values(getattr(args, 'authored_config', cfg), aligned, unspoken, issues)
+        if checks is not None:
+            plan['script_values'] = checks
         plan['snippet_outputs'] = evaluate_shots(cfg, issues)
         locate_problems(issues, plan['shots'])
         shot_states = states(plan['shots'], float(duration))

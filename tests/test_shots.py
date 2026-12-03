@@ -5,12 +5,13 @@ import json
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
 import wave
 
-from PIL import Image, ImageChops, ImageDraw, ImageFont
+from PIL import Image, ImageChops, ImageColor, ImageDraw, ImageFont
 
 from podcast_video_kit import episode, shot_layout as layout
 from podcast_video_kit.config import load_config
@@ -18,7 +19,7 @@ from podcast_video_kit.problems import Problems
 from podcast_video_kit.shot_render import ShotRenderer, face_box
 from podcast_video_kit.shots import evaluate_shots, resolve_shots, states, validate_shots
 from podcast_video_kit.snippets import evaluate, filter_indices, format_values
-from test_episode import cli_fixture, run_episode
+from test_episode import cli_fixture, docx, run_episode
 
 
 def anchor(turn=1, phrase=None):
@@ -74,13 +75,73 @@ class Planning(unittest.TestCase):
         src = 'def twice(x):\n    return x * 2\nout = []\nfor n in seed:\n    out.append(twice(n))\nout'
         self.assertEqual(evaluate(src, {'seed': [2, 6]}), [4, 12])
         self.assertEqual(evaluate('list(filter(lambda n: n > 1, seed))', {'seed':[1,3]}), [3])
-        for invalid in ('import socket\n1', 'open("file")', 'seed.__class__', '1 / 0', 'out = 1',
+        for invalid in ('1 / 0', 'out = 1', 'float("inf")',
                         '[float("inf")]', '{"no": "objects"}', '[[2]]'):
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):
                 evaluate(invalid, {'seed': []})
         with patch('podcast_video_kit.snippets.subprocess.run', side_effect=subprocess.TimeoutExpired('worker', 2)):
             with self.assertRaisesRegex(ValueError, 'time limit'):
                 evaluate('1', {})
+
+    def test_worker_accepts_ordinary_python_and_standard_library(self):
+        cases = [
+            ('from functools import reduce\nreduce(lambda a, b: a + b, seed, 0)', 5),
+            ('from functools import reduce\nreduce(lambda a, b: a if a > b else b, seed)', 3),
+            ('" small tile ".strip().upper()', 'SMALL TILE'),
+            ('import math\nmath.prod(seed)', 6),
+            ('import itertools\nlist(itertools.accumulate(seed))', [2, 5]),
+            ('x = 0\nwhile x < 4:\n    x += 1\nx', 4),
+            ('class Tile:\n    size = 3\nTile().size', 3),
+            ('print(seed)\nseed.__class__.__name__', 'list'),
+        ]
+        for source, expected in cases:
+            with self.subTest(source=source):
+                self.assertEqual(evaluate(source, {'seed': [2, 3]}), expected)
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder)/'tile.txt'
+            path.write_text('tile')
+            self.assertEqual(evaluate('with open(path) as f:\n    tile = f.read()\ntile',
+                                      {'path': str(path)}), 'tile')
+
+    def test_worker_data_names_shadow_builtins(self):
+        self.assertEqual(evaluate('sum', {'sum': 7}), 7)
+        with self.assertRaisesRegex(ValueError, 'not callable'):
+            evaluate('sum([2, 3])', {'sum': 7})
+
+    def test_worker_limits_and_unavailable_package_report_snippet_errors(self):
+        for source, message in [
+            ('while True:\n    pass\n0', 'limit'),
+            ('import socket\nsocket.create_connection(("127.0.0.1", 1))', 'network access is disabled'),
+            ('import PIL\n1', 'No module named'),
+            ('"x" * 1000001', 'exceeds 1 MB'),
+        ]:
+            with self.subTest(source=source):
+                issues = []
+                cfg = dict(snippets={'demo': source}, data={'seed': 1},
+                           shots=[shot('trace', snippet='demo', input='seed')])
+                self.assertEqual(evaluate_shots(cfg, issues), {})
+                self.assertEqual([row['code'] for row in issues], ['snippet_error'])
+                self.assertIn(message, issues[0]['message'])
+
+    @unittest.skipUnless(sys.platform.startswith('linux'), 'worker memory limit is Linux-only')
+    def test_worker_memory_limit(self):
+        with self.assertRaisesRegex(ValueError, 'MemoryError'):
+            evaluate('bytearray(512 << 20)\n1', {})
+
+    def test_unreadable_worker_result_reports_snippet_error(self):
+        for source in [
+            'import sys\nsys.exit(0)',
+            'import os\nos.write(1, b"tile")\n2',
+            'import os\nos.write(1, bytes([255]))\n2',
+            'import os\nos.write(1, b"1")\n2',
+        ]:
+            with self.subTest(source=source):
+                cfg = dict(snippets={'demo': source}, data={'seed': 1},
+                           shots=[shot('trace', snippet='demo', input='seed')])
+                issues = []
+                self.assertEqual(evaluate_shots(cfg, issues), {})
+                self.assertEqual([(p['code'], p['message']) for p in issues],
+                                 [('snippet_error', 'demo: snippet produced no readable result')])
 
     def test_evaluation_cache_foreign_code_and_display(self):
         cfg = dict(snippets={'raw':'let x: i32 = 4;', 'calc':'sum(seed)', 'bad':'absent'},
@@ -194,8 +255,114 @@ class EpisodeFixture(unittest.TestCase):
         self.assertEqual(plan['shots'][0]['steps'][0]['at']['time'], .25)
         self.assertEqual(plan['shots'][0]['end'], .65)
         self.assertEqual(plan['snippet_outputs'], {'c':[3,6]})
+        self.assertNotIn('script_values', plan)
         self.assertEqual((folder/'turns.txt').read_text().splitlines()[1], '2\tB\t0.750000\t0.950000\tAgain')
         self.assertEqual(list(folder.glob('*.png')), [])
+
+    def test_chain_plan_checks_hidden_values_and_display_only_header(self):
+        self.cfg.update(data={'run': ['one', 'Again']}, snippets={'header': 'let size = 2;'},
+                        shots=[shot('chain', data='run', snippet='header',
+                                    steps=[dict(at=anchor(2), show=1)])])
+        folder = self.run_cli(plan_only=True)
+        plan = json.loads((folder/'plan.json').read_text())
+        check = dict(shot=1, data='run', turns=[1, 2], values=['one', 'Again'], missing=[])
+        self.assertEqual(plan['script_values'], [check])
+        self.assertEqual(plan['snippet_outputs'], {})
+        self.cfg['data']['run'].append(5)
+        for name, options in [('plan', {'plan_only': True}), ('board', {'storyboard': True}), ('full', {})]:
+            with self.subTest(mode=name):
+                folder = self.run_cli(1, output=name, **options)
+                error, = json.loads((folder/'problems.json').read_text())
+                self.assertEqual((error['code'], error['shot'], error['step'], error['value'], error['turns']),
+                                 ('not_in_script', 1, 0, 5, [1, 2]))
+                self.assertEqual(json.loads((folder/'plan.json').read_text())['script_values'][0]['missing'], [5])
+                self.assertFalse((folder/'storyboard.png').exists())
+                self.assertFalse((folder/'episode.mp4').exists())
+
+    def test_chain_start_outside_script_only_reports_anchor_problem(self):
+        folder = self.run_cli(1, plan_only=True, shots=[shot('chain', anchor(9), data='seed')])
+        self.assertEqual([p['code'] for p in json.loads((folder/'problems.json').read_text())], ['anchor_not_found'])
+        self.assertEqual(json.loads((folder/'plan.json').read_text())['script_values'], [])
+
+    def test_chain_report_survives_independent_schema_errors(self):
+        shots = [shot('chain', anchor(0), data='seed'), shot('chain', data='seed', snippet='absent')]
+        folder = self.run_cli(1, plan_only=True, shots=shots)
+        check, = json.loads((folder/'plan.json').read_text())['script_values']
+        self.assertEqual(check, dict(shot=2, data='seed', values=[2, 5], missing=[2, 5], turns=[1, 1]))
+        errors = json.loads((folder/'problems.json').read_text())
+        self.assertEqual([e['shot'] for e in errors if e['code'] == 'not_in_script'], [2, 2])
+
+    def test_chain_omits_sentences_absent_from_the_recording(self):
+        docx(self.root/'script.docx', ['Script', 'A: Add one now. 77.', 'B: Again'])
+        folder = self.run_cli(1, plan_only=True, shots=[shot('chain', data='run')], data={'run': ['one', 77]})
+        plan = json.loads((folder/'plan.json').read_text())
+        self.assertEqual([s['text'] for s in plan['unspoken_sentences']], ['77.'])
+        self.assertEqual(plan['script_values'][0]['missing'], [77])
+        error, = json.loads((folder/'problems.json').read_text())
+        self.assertEqual((error['code'], error['turns']), ('not_in_script', [1, 1]))
+
+    def test_chain_row_limits_apply_before_reveals(self):
+        for field in ('data', 'input'):
+            with self.subTest(field=field):
+                visual = {'data': 'seed', field: 'wide'}
+                folder = self.run_cli(1, output=field, storyboard=True, shots=[shot('chain', **visual)],
+                                      data={'seed': ['one'], 'wide': ['one']*7})
+                error, = json.loads((folder/'problems.json').read_text())
+                self.assertEqual((error['code'], error['message'], error['step']),
+                                 ('card_overflow', 'Value row is wider than the card', 0))
+
+    def test_chain_stable_positions_fills_and_arrows(self):
+        cfg = dict(data={'run': [0, 'tile', 123456789], 'sizes': [2, 3]}, snippets={'header': 'sizes'})
+        material = layout.Material(self.root/'font.ttf', self.root/'font.ttf', cfg, {})
+        plain = Image.new('RGB', layout.SIZE, layout.PAPER)
+        for header in ({}, {'snippet': 'header'}):
+            for inputs in ({}, {'input': 'sizes'}):
+                with self.subTest(header=header, inputs=inputs):
+                    visual = dict(type='chain', data='run', **header, **inputs)
+                    marks = ([], [], [1], [1, 2]) if inputs else ([],)*4
+                    layers = [material.layer(dict(visual=visual, actions=dict(show=n, mark=m)))
+                              for n, m in enumerate(marks)]
+                    self.assertEqual(len({im.tobytes() for im in layers}), 4)
+                    _, top, _, bottom = ImageChops.difference(layers[-1], plain).getbbox()
+                    self.assertLessEqual(abs((top-layout.CARD[1])-(layout.CARD[3]-bottom)), 1)
+                    out_y = bottom - layout.BOX_H
+                    in_y = out_y - (layout.OUTPUT_Y-layout.INPUT_Y)
+                    xs = [layout.SIZE[0]//2 + i*(layout.BOX_W+layout.GAP) for i in (-1, 0, 1)]
+                    ins = [layout.SIZE[0]//2 + i*(layout.BOX_W+layout.GAP)//2 for i in (-1, 1)]
+                    for n, im in enumerate(layers):
+                        self.assertIsNone(layout.occlusion(im))
+                        for i, x in enumerate(xs):
+                            color = layout.PAPER if i >= n else layout.HIGHLIGHT if i+1 == n else layout.BOX_FILL
+                            self.assertEqual(im.getpixel((x, out_y+8)), ImageColor.getrgb(color))
+                        if inputs:
+                            for i, x in enumerate(ins, 1):
+                                color = layout.HIGHLIGHT if i in marks[n] else layout.BOX_FILL
+                                self.assertEqual(im.getpixel((x, in_y+8)), ImageColor.getrgb(color))
+                                color = layout.MUTED if i in marks[n] else layout.PAPER
+                                self.assertEqual(im.getpixel((x, in_y+layout.BOX_H+layout.ARROW_HALF)),
+                                                 ImageColor.getrgb(color))
+                            if marks[n]:
+                                self.assertEqual(im.getpixel((xs[n-1], out_y-layout.ARROW_HEAD)),
+                                                 ImageColor.getrgb(layout.MUTED))
+                        # Midpoints in the gaps remain empty until both boxes are visible.
+                        for i, (x, y) in enumerate(zip(xs, xs[1:]), 2):
+                            color = layout.MUTED if n >= i else layout.PAPER
+                            self.assertEqual(im.getpixel(((x+y)//2, out_y+layout.BOX_H//2)), ImageColor.getrgb(color))
+                    edge = (xs[0]-15, out_y, xs[0]+15, out_y+layout.BOX_BORDER)
+                    self.assertEqual(layers[1].crop(edge).tobytes(), layers[-1].crop(edge).tobytes())
+                    if inputs:
+                        edge = (ins[0]-15, in_y, ins[0]+15, in_y+layout.BOX_BORDER)
+                        self.assertEqual(layers[0].crop(edge).tobytes(), layers[-1].crop(edge).tobytes())
+
+    def test_chain_can_hide_values_and_clear_marks_independently(self):
+        row = shot('chain', {'turn': 1, 'time': 0}, data='seed', input='seed',
+                   steps=[dict(at={'time': 1}, mark=[2]), dict(at={'time': 2}, show=2),
+                          dict(at={'time': 3}, show=0), dict(at={'time': 4}, mark=[])])
+        material = layout.Material(self.root/'font.ttf', self.root/'font.ttf', self.cfg, {})
+        layers = [material.layer(s).tobytes() for s in states([dict(row, end=5)], 5)]
+        self.assertEqual(len(set(layers)), 3)
+        self.assertEqual(layers[1], layers[3])
+        self.assertEqual(layers[0], layers[4])
 
     def test_card_caption_occlusion_and_overflow_preflight(self):
         src = 'W'*250
