@@ -1,7 +1,7 @@
 """Shot-mode portrait preparation, window preflight and Pillow compositor."""
 from bisect import bisect_right
 from io import BytesIO
-from math import ceil
+from math import ceil, floor
 
 from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageFont, ImageOps
 
@@ -66,13 +66,17 @@ def _cover_mouth_box(image, bounds, mouth):
     dx = (w-image.width*scale)/2 + bounds[0]*scale
     dy = (h-image.height*scale)/2 + bounds[1]*scale
     l, t, r, b = mouth.box
-    left, right = max(0, round(l*scale+dx)), min(w, round(r*scale+dx))
-    top, bottom = max(0, round(t*scale+dy)), min(h, round(b*scale+dy))
-    # A thin patch inside the frame keeps one pixel instead of rounding away.
-    if left == right and 0 <= l*scale+dx < w:
-        left, right = min(left, w-1), min(left, w-1)+1
-    if top == bottom and 0 <= t*scale+dy < h:
-        top, bottom = min(top, h-1), min(top, h-1)+1
+
+    def span(low, high, size):
+        start, end = max(0, round(low)), min(size, round(high))
+        # A patch thinner than one output pixel can round to nothing. Keep the pixel that holds its midpoint.
+        if start == end and 0 <= (middle := (low+high)/2) < size:
+            start = floor(middle)
+            end = start+1
+        return start, end
+
+    left, right = span(l*scale+dx, r*scale+dx, w)
+    top, bottom = span(t*scale+dy, b*scale+dy, h)
     if left < right and top < bottom:
         return left, top, right, bottom
     return None

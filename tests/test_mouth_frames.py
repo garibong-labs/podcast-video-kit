@@ -407,6 +407,24 @@ class MouthFrameTests(unittest.TestCase):
                 l, t, r, b = _cover_mouth_box(large, bounds, SimpleNamespace(box=(900, row, 1500, row+1)))
                 self.assertEqual((r-l, b-t), (360, 1))
         self.assertIsNone(_cover_mouth_box(large, bounds, SimpleNamespace(box=(0, 600, 100, 640))))
+        # The kept pixel is the one that holds the patch. Source row 1438 of a 5120 x 2880 portrait
+        # projects to [359.5, 359.75), which is output row 359 although both ends round to 360.
+        huge = SimpleNamespace(width=5120, height=2880)
+        bounds = (0, 0, 5120, 2880)
+        self.assertEqual(_cover_mouth_box(huge, bounds, SimpleNamespace(box=(2000, 1438, 3000, 1439)))[1::2], (359, 360))
+        self.assertEqual(_cover_mouth_box(huge, bounds, SimpleNamespace(box=(2558, 1000, 2559, 1800)))[0::2], (639, 640))
+        for size in ((5120, 2880), (2560, 1440), (3840, 2160)):
+            scale = 1280/size[0]
+            frame = SimpleNamespace(width=size[0], height=size[1])
+            for start in range(size[1]//2-30, size[1]//2+30):
+                with self.subTest(size=size, start=start):
+                    middle = (start+.5)*scale
+                    _, top, _, bottom = _cover_mouth_box(frame, (0, 0, *size), SimpleNamespace(box=(1000, start, 2000, start+1)))
+                    self.assertEqual(bottom-top, 1)
+                    self.assertTrue(top <= middle < bottom)
+                    left, _, right, _ = _cover_mouth_box(frame, (0, 0, *size), SimpleNamespace(box=(start, 500, start+1, 900)))
+                    self.assertEqual(right-left, 1)
+                    self.assertTrue(left <= middle < right)
 
     def test_shot_selection_in_both_views(self):
         args, cfg = self.load()
