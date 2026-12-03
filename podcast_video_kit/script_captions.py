@@ -124,11 +124,6 @@ def sentence_plan(turns, words, match_data):
                             end=timed[-1].end if spoken else None)
             sentences.append(sentence)
             if spoken:
-                # A gap on both sides of the alignment represents a substitution
-                # (often code read aloud). A gap only on the ASR side is extra speech.
-                for (left_char, left_token), (right_char, right_token) in zip(char_hits, char_hits[1:]):
-                    if right_char > left_char + 1:
-                        replacements.update(range(left_token + 1, right_token))
                 left, right = sentence['start'], sentence['end']
                 if char_hits[0][0] > first_char:
                     left = adjacent_edge(char_hits[0][1], -1, left, char_hits[0][0]-first_char)
@@ -139,15 +134,15 @@ def sentence_plan(turns, words, match_data):
                 tokens[-1].sentence_end = True
                 display.extend(tokens)
         cursor += len(part)
-    # An ASR word consumed by a matched or interpolated script word already
-    # has reviewed display text. Keep independent ASR words in timing order.
-    ends = [w.end for w in display]
+    # Gaps between timed words still belong to their spoken sentence.
+    spoken = [s for s in sentences if s['spoken']]
+    ends = [s['end'] for s in spoken]
     extras = []
-    for token, (start, end, raw) in enumerate(words):
+    for token, (start, end, _) in enumerate(words):
         if token in replacements:
             continue
         i = bisect_right(ends, start)
-        if i < len(display) and display[i].start < end:
+        if i < len(spoken) and spoken[i]['start'] < end:
             continue
         extras.append(_asr_word(words, token, ''))
     ordered = sorted([*display, *extras], key=lambda w: (w.start, w.end))

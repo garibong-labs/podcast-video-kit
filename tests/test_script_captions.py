@@ -49,14 +49,52 @@ class ScriptCaptions(unittest.TestCase):
         self.assertEqual((projection.words[0].start, projection.words[0].end), (.2,.8))
         self.assertEqual(projection.interpolated, [])
 
-    def test_edge_estimates_and_true_adlibs_inside_and_outside_sentences(self):
+    def test_edge_estimates_own_interior_asr_and_preserve_exterior_adlibs(self):
         turns = [dict(speaker='B', text='XX begin end YY.')]
         words = [(0,.2,'oh'), (1,1.3,'hh'), (1.3,2,'begin'), (2,2.2,'uh'),
                  (2.2,2.6,' end'), (2.6,2.8,' hh'), (4,4.4,' um')]
         projection = sentence_plan(turns, words, _match_alignment(turns, words))
         self.assertEqual([(r['text'],r['start'],r['end']) for r in projection.interpolated],
                          [('XX',1,1.3), ('YY.',2.6,2.8)])
-        self.assertEqual([(w.text,w.speaker) for w in projection.extras], [('oh',''),('uh',''),('um','')])
+        self.assertEqual([(w.text,w.speaker) for w in projection.extras], [('oh',''),('um','')])
+
+    def test_spoken_code_owns_unmatched_asr_between_adjacent_script_tokens(self):
+        turns = [dict(speaker='A', text='def tile_count(n): return n')]
+        words = [(0, .1, 'def'), (.1, .4, ' tile_count(n)'), (.4, .7, ' zzz'),
+                 (.7, .9, ' return'), (.9, 1, ' n')]
+        cues = _caption_plan(turns, words, _match_alignment(turns, words), 38, 'script')[-1]
+        self.assertEqual([(c['speaker'], c['text'], c['start'], c['end']) for c in cues],
+                         [('A', 'def tile_count(n): return n', 0, 1)])
+
+    def test_gap_between_sentences_of_one_speaker_keeps_adlib(self):
+        turns = [dict(speaker='B', text='Pick tiles! Count rows!')]
+        words = [(0, .4, 'Pick tiles'), (.4, .5, ' zzz'), (.5, .9, ' Count rows')]
+        cues = _caption_plan(turns, words, _match_alignment(turns, words), 38, 'script')[-1]
+        self.assertEqual([(c['speaker'], c['text']) for c in cues],
+                         [('B', 'Pick tiles!'), ('', 'zzz'), ('B', 'Count rows!')])
+
+    def test_asr_assigned_to_a_partly_matched_sentence_edge_stays_assigned(self):
+        turns = [dict(speaker='A', text='hexbin now!')]
+        words = [(0, .1, 'zzz'), (.1, .3, ' bin'), (.3, .5, ' now')]
+        projection = sentence_plan(turns, words, _match_alignment(turns, words))
+        self.assertEqual(projection.sentences[0]['start'], .1)
+        self.assertEqual(projection.extras, [])
+
+    def test_run_audit_counts_every_intervening_cue_and_allows_touching_adlib(self):
+        from tools.check_caption_runs import split_runs
+
+        turns = [dict(speaker='B', text='batch_id = tile')]
+        words = [(0, .3, 'batch_id'), (.3, .4, ' ='), (.6, .8, ' tile'), (.8, 1, ' zzz')]
+        projection = sentence_plan(turns, words, _match_alignment(turns, words))
+        owner = dict(speaker='B', text=turns[0]['text'], start=0, end=.8)
+        adlib = dict(speaker='', text='zzz', start=.8, end=1)
+        self.assertEqual(split_runs(projection, [owner, adlib]), [])
+        for speaker in ('', 'A', 'B'):
+            with self.subTest(speaker=speaker):
+                middle = dict(speaker=speaker, text='zzz', start=.4, end=.6)
+                cues = [dict(owner, text='batch_id =', end=.4), middle,
+                        dict(owner, text='tile', start=.6), adlib]
+                self.assertEqual(split_runs(projection, cues), [dict(start=0, end=.8, cues=[1, 2, 3])])
 
     def test_threshold_is_inclusive_and_episode_alignment_guard_still_applies(self):
         turns = [dict(speaker='A', text='catxxxxyyyyy. ' + 'Q'*35 + '. Listen again.')]
