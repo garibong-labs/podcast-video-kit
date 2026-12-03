@@ -3,7 +3,7 @@ from bisect import bisect_right
 from io import BytesIO
 from math import ceil
 
-from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageOps
+from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageFont, ImageOps
 
 from . import shot_layout as layout
 from .mouth import POSE_COUNT, mouth_level, read_portrait
@@ -42,18 +42,21 @@ def _cover_mouth_box(image, bounds, mouth):
 
 
 def _inspection_row(speaker, samples, scores):
-    width = max([114] + [img.width+12 for img in samples if img is not None])
+    font = ImageFont.load_default()
+    labels = [f'{i}   tone {s.tone:.2f}   residual {s.residual:.2f}' for i, s in enumerate(scores)]
+    width = 12 + max([ceil(font.getlength(label)) for label in labels]
+                     + [img.width for img in samples if img is not None])
     height = max((img.height for img in samples if img is not None), default=20)
     row = Image.new('RGB', (width*POSE_COUNT+24, height+64), '#262322')
     draw = ImageDraw.Draw(row)
     draw.text((12, 6), f'Voice {speaker}   |   mouth at full hosts-view scale', fill='white')
-    for index, (sample, score) in enumerate(zip(samples, scores)):
+    for index, (sample, label) in enumerate(zip(samples, labels)):
         x = 12+index*width
         if sample is None:
             draw.text((x, 30), 'Outside view', fill='white')
         else:
             row.paste(sample, (x, 28))
-        draw.text((x, height+34), f'{index}   MAE {score:.2f}', fill='white')
+        draw.text((x, height+34), label, fill='white', font=font)
     return row
 
 

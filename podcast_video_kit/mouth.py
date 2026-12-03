@@ -4,7 +4,7 @@ from dataclasses import dataclass
 import math
 
 import numpy as np
-from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageOps, ImageStat
+from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageOps
 
 from .problems import Problems, problem
 
@@ -84,9 +84,25 @@ class Mouth:
 
 
 # Ellipse radii in lip widths on the EXIF-oriented portrait.
-FRAME_RADII = (1.6, 1.1)
+FRAME_RADII = (0.95, 0.60)
+FRAME_CENTER_Y = 0.10   # Lip widths below the landmark to clear the nose shadow.
+FRAME_CORE = 0.85       # Fraction of each radius with full opacity.
 RING_SCALE = 1.20
-MAX_RING_MAE = 8.0  # Alignment error in 8-bit channel units.
+CONTENT_DELTA = 24       # Largest absolute RGB channel difference, in 8-bit units.
+CONTENT_GROW = 3 / 84    # Dilation radius in lip widths.
+TONE_SIGMA = 1 / 6       # Gaussian standard deviation in lip widths.
+MIN_TONE_WEIGHT = 0.01   # Use the global estimate below 1% local Gaussian support.
+# Calibration in pose order (tone / residual, 8-bit units):
+# A: 5.24/1.74, 2.67/1.77, 0/0, 5.46/2.04. B: 0/0, 4.61/1.64, 7.41/1.66, 7.83/1.54.
+# Limits allow 1.79x the largest measured tone and 1.57x the largest residual.
+MAX_RING_TONE = 14.0
+MAX_RING_RESIDUAL = 3.2
+
+
+@dataclass(frozen=True)
+class RingScores:
+    tone: float
+    residual: float
 
 
 @dataclass
@@ -94,7 +110,7 @@ class MouthFrames:
     # Like Mouth.box, this box is relative to the alpha-trimmed portrait.
     box: tuple[int, int, int, int]
     patches: list[Image.Image]
-    scores: list[float]
+    scores: list[RingScores]
 
     def pose(self, image, level):
         posed = image.copy()
@@ -109,6 +125,7 @@ def _signature(src):
 def _frame_regions(image, point):
     x, y, width = point
     cx, cy, w = x * image.width, y * image.height, width * image.width
+    cy += FRAME_CENTER_Y * w
     rx, ry = (factor * w for factor in FRAME_RADII)
 
     def clipped_box(scale):
@@ -119,21 +136,78 @@ def _frame_regions(image, point):
     l, t, r, b = outer = clipped_box(RING_SCALE)
     ys, xs = np.ogrid[t:b, l:r]
     radius = np.sqrt(((xs+.5-cx)/rx)**2 + ((ys+.5-cy)/ry)**2)
-    ring = Image.fromarray((radius > 1) & (radius <= RING_SCALE)).convert('L')
-    if not ring.getbbox():
+    area = radius <= RING_SCALE
+    ring = (radius > 1) & area
+    if not ring.any():
         raise ValueError('Mouth frame alignment ring falls outside the portrait')
     left, top, right, bottom = patch = clipped_box(1)
     radius = radius[top-t:bottom-t, left-l:right-l]
-    # The inner 75% is opaque. Smoothstep feathers to zero at the ellipse boundary.
-    u = np.clip((1-radius)/.25, 0, 1)
+    # Smoothstep feathers from the opaque core to zero at the ellipse boundary.
+    u = np.clip((1-radius)/(1-FRAME_CORE), 0, 1)
     mask = Image.fromarray(np.rint(255*u*u*(3-2*u)).astype('uint8'))
-    return outer, ring, patch, mask
+    return outer, area, ring, patch, mask
+
+
+def _tone_samples(delta, lip_width, visible_area):
+    changed = np.max(np.abs(delta), axis=2) >= CONTENT_DELTA
+    grow = max(1, round(lip_width * CONTENT_GROW))
+    mask = Image.fromarray((changed & visible_area).astype('uint8'))
+    grown = np.asarray(mask.filter(ImageFilter.MaxFilter(2 * grow + 1)))
+    return visible_area & (grown == 0)
+
+
+def _gaussian_blur(values, sigma):
+    radius = math.ceil(3 * sigma)
+    kernel = np.exp(-0.5 * (np.arange(-radius, radius + 1) / sigma) ** 2)
+    kernel /= kernel.sum()
+
+    def blur_line(line):
+        # Zero padding excludes samples beyond the measured area.
+        return np.convolve(line, kernel, mode='full')[radius:radius + line.size]
+
+    return np.apply_along_axis(blur_line, 0, np.apply_along_axis(blur_line, 1, values))
+
+
+def _tone_match(original, edited, lip_width, area, ring):
+    """Match RGB using visible, low-difference neighbours on the oriented crop."""
+    if original.tobytes() == edited.tobytes():
+        return original.convert('RGB'), RingScores(0.0, 0.0)
+    base = np.asarray(original, dtype=float)
+    frame = np.asarray(edited, dtype=float)
+    delta = frame[:, :, :3] - base[:, :, :3]
+    shared_alpha = np.minimum(base[:, :, 3], frame[:, :, 3]) / 255
+    samples = _tone_samples(delta, lip_width, area & (shared_alpha > 0))
+    weight = samples * shared_alpha
+    if samples.any():
+        mean = np.average(delta[samples], axis=0, weights=weight[samples])
+        weighted = np.dstack((delta * weight[:, :, None], weight))
+        blurred = _gaussian_blur(weighted, lip_width * TONE_SIGMA)
+        support = blurred[:, :, 3:]
+        offset = np.broadcast_to(mean, delta.shape).copy()
+        np.divide(blurred[:, :, :3], support, out=offset, where=support >= MIN_TONE_WEIGHT)
+    else:
+        # With no usable skin, the ring's signed mean distinguishes a uniform
+        # cast from texture. The residual still measures all visible ring pixels.
+        visible_ring = ring & (shared_alpha > 0)
+        mean = (np.average(delta[visible_ring], axis=0, weights=shared_alpha[visible_ring])
+                if visible_ring.any() else np.zeros(3))
+        offset = np.broadcast_to(mean, delta.shape).copy()
+
+    # Exact source pixels need no correction, even beside low-contrast edits.
+    offset[np.all(delta == 0, axis=2)] = 0
+    corrected = np.rint(np.clip(frame[:, :, :3] - offset, 0, 255)).astype('uint8')
+    tone = np.abs(offset[ring] * shared_alpha[ring, None]).mean()
+    base_rgb = base[ring, :3] * (base[ring, 3:] / 255)
+    edited_rgb = corrected[ring] * (frame[ring, 3:] / 255)
+    residual = max(np.abs(edited_rgb - base_rgb).mean(), np.abs(frame[ring, 3] - base[ring, 3]).mean())
+    return Image.fromarray(corrected), RingScores(float(tone), float(residual))
 
 
 def _read_mouth_frames(paths, signature, image, bounds, point, speaker):
-    outer, ring, box, mask = _frame_regions(image, point)
-    reference = image.crop(outer).convert('RGBa')
+    outer, area, ring, box, mask = _frame_regions(image, point)
+    reference = image.crop(outer)
     original = image.crop(box)
+    local_box = (box[0]-outer[0], box[1]-outer[1], box[2]-outer[0], box[3]-outer[1])
     patches, scores, issues = [], [], []
     for index, path in enumerate(paths):
         where = dict(voice=speaker, index=index)
@@ -149,14 +223,14 @@ def _read_mouth_frames(paths, signature, image, bounds, point, speaker):
         except (OSError, ValueError, Image.DecompressionBombError) as exc:
             issues.append(problem('invalid_image', f'{label}: {exc}', **where))
             continue
-        delta = ImageChops.difference(reference, frame.crop(outer).convert('RGBa'))
-        red, green, blue, alpha = ImageStat.Stat(delta, ring).mean
-        score = max((red + green + blue) / 3, alpha)
-        if score > MAX_RING_MAE:
-            issues.append(problem('mouth_frame_misaligned',
-                f'{label}: ring MAE {score:.3f} exceeds {MAX_RING_MAE:g}', value=score, **where))
-            continue
-        patch = Image.composite(frame.crop(box), original, mask)
+        corrected, score = _tone_match(reference, frame.crop(outer), point[2]*image.width, area, ring)
+        for measure, value, limit in (('tone', score.tone, MAX_RING_TONE),
+                                      ('residual', score.residual, MAX_RING_RESIDUAL)):
+            if value > limit:
+                issues.append(problem('mouth_frame_misaligned',
+                    f'{label}: ring {measure} {value:.3f} exceeds {limit:g}',
+                    measure=measure, value=value, **where))
+        patch = Image.composite(corrected.crop(local_box), original.convert('RGB'), mask)
         patch.putalpha(original.getchannel('A'))
         patches.append(patch)
         scores.append(score)

@@ -32,7 +32,9 @@ Prepare the four optional poses once per voice and reuse them across episodes. S
 
 Match the source canvas, pixel mode and EXIF orientation. If the editor needs a square, crop the whole head and headphones, record the pixel bounds, then resize only the edited crop to its original size and paste it back at the same offset. Keep the prompts and source crops private. Save the four paths relative to the manifest that declares them. Each voice with frames also needs its own `mouth_motion` landmark.
 
-Run a storyboard and inspect the four labeled crops for each configured voice in `hosts-check.png` at 100%. They show the composited mouth at full hosts-view scale. Check the increase in openness, the mouth corners, and the skin around the lips. The number under each crop measures the change in the surrounding ring before compositing. The limit of 8 on a 0–255 scale allows small texture differences seen in aligned portrait edits. A preview covering both voices and a pause lets you check these poses at speaking speed before a full render.
+Small differences in generated skin colour can flicker as the speaker changes poses. The CLI estimates the colour cast from nearby skin, excluding large changes around the lips. It subtracts that cast and pastes the mouth through a feathered ellipse with radii of 0.95 lip widths horizontally and 0.60 vertically, centred 0.10 lip widths below the landmark.
+
+Run a storyboard and inspect the four labeled crops in `hosts-check.png` at 100%. Under each crop, **tone** is the mean absolute colour correction in the surrounding ring (limit 14), and **residual** is the remaining ring error (limit 3.2). Both use a 0–255 scale. Check the mouth corners, lip shading and increasing openness even when both scores pass. A smooth ring can hide a shift. Preview a passage with both voices and a pause to check the surrounding skin as the poses switch.
 
 ## Workflow
 
@@ -265,7 +267,7 @@ Use `shot`, `step` (zero means opening state), `turn`, `phrase`, absolute `time`
 | `invalid_image` | The optional studio image cannot be decoded | Check its path and local image file. |
 | `invalid_portrait` | Portrait decode, face crop or lip calibration failed | Check the oriented image, transparency and normalized coordinates. |
 | `mouth_frame_size` | The frame's source dimensions, mode or EXIF orientation differs from the portrait | Export the frame in matching geometry and mode and preserve its orientation. |
-| `mouth_frame_misaligned` | The surrounding ring exceeds the alignment limit | Inspect the reported voice, zero-based index and value. Check the source, crop coordinates and lighting, then redo that edit. |
+| `mouth_frame_misaligned` | The frame exceeds a ring limit for tone or residual | Use the reported voice, zero-based index, measure and value. For tone, check lighting and skin colour. For residual, compare crop position, contours, texture and transparency against the original. |
 | `invalid_font` | The selected text or code font cannot load | Point to a readable local font file. |
 | `card_overflow` | Material exceeds its allocated space at minimum size | Split or shorten script-backed material and review the full-size state. |
 | `occlusion` | Material pixels intersect a host circle or ring | Rework the affected state to reduce its extent, then inspect the storyboard. |

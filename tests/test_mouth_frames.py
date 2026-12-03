@@ -4,11 +4,13 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
+import numpy as np
 from PIL import Image, ImageChops, ImageDraw, ImageFont
 
 from podcast_video_kit import shot_layout as layout
 from podcast_video_kit.config import load_config
-from podcast_video_kit.mouth import MAX_RING_MAE, read_portrait
+from podcast_video_kit.mouth import (MAX_RING_RESIDUAL, MAX_RING_TONE, RingScores,
+                                     _frame_regions, _tone_match, read_portrait)
 from podcast_video_kit.problems import Problems
 from podcast_video_kit.render import Renderer
 from podcast_video_kit.shot_render import ShotRenderer
@@ -71,20 +73,91 @@ class MouthFrameTests(unittest.TestCase):
 
     def test_feather_and_pixel_identity_outside_region(self):
         args, cfg = self.load()
-        # A small uniform exposure difference makes the feather measurable.
         path = cfg['mouth_frames']['A'][1]
         with Image.open(path) as source:
-            ImageChops.add(source, Image.new('RGB', source.size, (6, 6, 6))).save(path)
+            frame = source.copy()
+        # Cross the feather, the surrounding ring and the corners of the bounding box.
+        frame.paste('white', (138, 82, 148, 83))
+        frame.putpixel((142, 69), (255, 255, 255))
+        frame.save(path)
         original, _, frames = read_portrait(args.portrait_a, self.point, 'A', cfg['mouth_frames']['A'])
         posed = frames.pose(original, 1)
-        expected = original.copy()
-        expected.paste(posed.crop(frames.box), frames.box[:2])
-        self.assertEqual(posed.tobytes(), expected.tobytes())
-        self.assertEqual(posed.getpixel(frames.box[:2]), original.getpixel(frames.box[:2]))
-        self.assertEqual(posed.getpixel((120, 80))[:3], tuple(v+6 for v in self.color('A', 1)))
-        self.assertTrue(any(0 < posed.getpixel((x,80))[0]-original.getpixel((x,80))[0] < 6
-                            for x in range(144, 159)))
-        self.assertAlmostEqual(frames.scores[1], 6)
+        y, x = np.ogrid[:160, :240]
+        outside = ((x+.5-120)/22.8)**2 + ((y+.5-82.4)/14.4)**2 >= 1
+        np.testing.assert_array_equal(np.asarray(posed)[outside], np.asarray(original)[outside])
+        self.assertLess(original.getpixel((141, 82))[0], posed.getpixel((141, 82))[0])
+        self.assertLess(posed.getpixel((141, 82))[0], 255)
+
+    def test_tone_matching_constant_and_gradient(self):
+        args, cfg = self.load()
+        with Image.open(args.portrait_a) as source:
+            base = np.array(source, dtype=int)
+        x = np.arange(base.shape[1])
+        slope = np.clip(np.rint((x-120)/4), -9, 9).astype(int)
+        gradient = np.stack((7+slope, 4-slope, slope-2), axis=-1)
+        for name, tint in [('constant', [9, 6, -3]), ('gradient', gradient)]:
+            with self.subTest(tint=name):
+                frame = base.copy()
+                frame[77:84, 112:129] = [30, 32, 36]
+                Image.fromarray((frame+tint).astype('uint8')).save(cfg['mouth_frames']['A'][0])
+                original, _, frames = read_portrait(args.portrait_a, self.point, 'A', cfg['mouth_frames']['A'])
+                posed = np.array(frames.pose(original, 0), dtype=int)[:, :, :3]
+                _, _, _, box, mask = _frame_regions(original, self.point)
+                skin = np.zeros(base.shape[:2], dtype=bool)
+                l, t, r, b = box
+                skin[t:b, l:r] = np.asarray(mask) == 255
+                skin[77:84, 112:129] = False
+                np.testing.assert_allclose(posed[skin], base[skin], atol=1)
+                np.testing.assert_allclose(posed[80, 120], [30, 32, 36], atol=1)
+
+    def test_identical_frame_and_unchanged_skin_are_exact(self):
+        args, cfg = self.load()
+        paths = cfg['mouth_frames']['A']
+        with Image.open(args.portrait_a) as original:
+            original.save(paths[0])
+            frame = original.copy()
+            # A subtle edit below the content threshold can influence nearby estimates.
+            box = (114, 77, 127, 83)
+            frame.paste(ImageChops.add(frame.crop(box), Image.new('RGB', (13, 6), (12, 4, 0))), box)
+            frame.save(paths[1])
+        base, _, frames = read_portrait(args.portrait_a, self.point, 'A', paths)
+        self.assertEqual(frames.patches[0].tobytes(), base.crop(frames.box).tobytes())
+        same = np.all(np.asarray(frame) == np.asarray(base)[:, :, :3], axis=2)
+        np.testing.assert_array_equal(np.asarray(frames.pose(base, 1))[same], np.asarray(base)[same])
+
+    def test_sparse_tone_samples_fall_back_to_their_mean(self):
+        base = Image.new('RGBA', (240, 160), (110, 120, 130, 255))
+        outer, area, ring, _, _ = _frame_regions(base, self.point)
+        base = base.crop(outer)
+        frame = Image.new('RGBA', base.size, (180, 160, 165, 255))
+        # Only a sliver on the left is usable. Its mean corrects the opposite
+        # side, which is beyond the support of the truncated Gaussian.
+        frame.paste((117, 123, 128, 255), (0, 0, 7, frame.height))
+        with np.errstate(divide='raise', invalid='raise'):
+            corrected, scores = _tone_match(base, frame, 24, area, ring)
+        self.assertEqual(corrected.getpixel((frame.width-5, frame.height//2)), (173, 157, 167))
+        self.assertAlmostEqual(scores.tone, 4)
+
+    def test_ring_reports_texture_and_uniform_tint_separately(self):
+        args, cfg = self.load()
+        base = np.full((160, 240, 3), 128, dtype='uint8')
+        Image.fromarray(base).save(args.portrait_a)
+        paths = cfg['mouth_frames']['A']
+        for path in paths:
+            Image.fromarray(base).save(path)
+        stripes = base.copy()
+        stripes[:, ::2] += 50
+        stripes[:, 1::2] -= 50
+        Image.fromarray(stripes).save(paths[1])
+        Image.fromarray(base + 45).save(paths[2])
+        with self.assertRaises(Problems) as cm:
+            read_portrait(args.portrait_a, self.point, 'A', paths)
+        issues = cm.exception.entries
+        self.assertEqual([(p['code'], p['voice'], p['index'], p['measure']) for p in issues],
+                         [('mouth_frame_misaligned', 'A', 1, 'residual'),
+                          ('mouth_frame_misaligned', 'A', 2, 'tone')])
+        self.assertGreater(issues[0]['value'], MAX_RING_RESIDUAL)
+        self.assertGreater(issues[1]['value'], MAX_RING_TONE)
 
     def test_exif_oriented_frames_follow_landmarks_inside_transparent_margins(self):
         portrait = Image.new('RGBA', (200, 140))
@@ -107,7 +180,7 @@ class MouthFrameTests(unittest.TestCase):
         posed = frames.pose(trimmed, 0)
         self.assertEqual(posed.getpixel((110-bounds[0], 80-bounds[1])), (55, 22, 99, 180))
         self.assertEqual(posed.getchannel('A').tobytes(), trimmed.getchannel('A').tobytes())
-        self.assertEqual(frames.scores, [0]*4)
+        self.assertEqual(frames.scores, [RingScores(0, 0)]*4)
 
     def test_metadata_and_shift_fail_shot_preflight_with_voice_index_and_value(self):
         args, cfg = self.load()
@@ -124,7 +197,8 @@ class MouthFrameTests(unittest.TestCase):
         self.assertEqual([(p['code'], p['voice'], p['index']) for p in issues],
                          [('mouth_frame_size', 'A', i) for i in range(3)]
                          + [('mouth_frame_misaligned', 'A', 3)])
-        self.assertGreater(issues[-1]['value'], MAX_RING_MAE)
+        self.assertEqual(issues[-1]['measure'], 'residual')
+        self.assertGreater(issues[-1]['value'], MAX_RING_RESIDUAL)
         self.assertFalse((args.output/'hosts-check.png').exists())
 
     def test_shot_selection_in_both_views(self):
