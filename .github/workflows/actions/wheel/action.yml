@@ -1,0 +1,29 @@
+name: Test the installed wheel
+description: Build both distributions and run the suite against the installed wheel.
+runs:
+  using: composite
+  steps:
+    - name: Build and check distributions
+      shell: bash
+      run: |
+        python -m build
+        twine check --strict dist/*
+    - name: Install and verify the wheel
+      shell: bash
+      run: |
+        python -m pip install dist/*.whl
+        rm -r podcast_video_kit
+        python - <<'PY'
+        from pathlib import Path
+        from sysconfig import get_path
+        import podcast_video_kit
+
+        location = Path(podcast_video_kit.__file__).resolve()
+        print(location)
+        assert location.is_relative_to(Path(get_path("purelib")).resolve()), location
+        PY
+    - name: Test the installed CLI and package
+      shell: bash
+      run: |
+        podcast-video-kit --help
+        python -m tools.run_tests --no-skips

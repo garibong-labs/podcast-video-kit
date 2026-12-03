@@ -1,0 +1,22 @@
+name: Set up the test environment
+description: Install Python, FFmpeg, and fonts for synthetic media tests.
+inputs:
+  python-version:
+    description: Python version to test
+    required: true
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-python@v7
+      with:
+        python-version: ${{ inputs.python-version }}
+    - if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y ffmpeg fonts-dejavu-core fonts-noto-cjk
+    - if: runner.os == 'macOS'
+      shell: bash
+      env:
+        HOMEBREW_NO_AUTO_UPDATE: '1'
+      run: brew install ffmpeg

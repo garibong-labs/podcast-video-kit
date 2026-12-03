@@ -1,20 +1,36 @@
 name: Source checks
-on: [push, pull_request]
+on: pull_request
 permissions:
   contents: read
+concurrency:
+  group: source-checks-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
 jobs:
-  test:
+  quick:
     runs-on: ubuntu-latest
-    strategy:
-      matrix:
-        python: ['3.11', '3.14']
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: ./.github/workflows/actions/test-environment
         with:
-          python-version: ${{ matrix.python }}
-      - run: sudo apt-get update && sudo apt-get install -y ffmpeg fonts-dejavu-core
-      - run: python -m pip install .
-      - run: podcast-video-kit --help
-      - run: python -m unittest discover -s tests -v
+          python-version: '3.14'
+      - run: python -m pip install --group dev
+      - run: ruff check podcast_video_kit tests tools
       - run: python -m compileall -q podcast_video_kit tools reference tests
+      - uses: ./.github/workflows/actions/wheel
+
+  oldest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/workflows/actions/test-environment
+        with:
+          python-version: '3.11'
+      - name: Install the lowest direct dependencies
+        run: |
+          python -m pip install uv
+          uv pip install --system --resolution lowest-direct .
+          python -c "import numpy, PIL; print(numpy.__version__, PIL.__version__)"
+      - run: python -m tools.run_tests --no-skips

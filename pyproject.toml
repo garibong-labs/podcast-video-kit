@@ -6,6 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "podcast-video-kit"
 version = "0.1.0"
 description = "Local 2D podcast video CLI"
+readme = "README.md"
 requires-python = ">=3.11"
 dependencies = ["numpy>=1.26,<3", "Pillow>=10.1,<13"]
 
@@ -14,3 +15,13 @@ podcast-video-kit = "podcast_video_kit.__main__:main"
 
 [tool.setuptools.packages.find]
 include = ["podcast_video_kit"]
+
+[dependency-groups]
+dev = ["ruff>=0.16,<0.17", "build", "twine"]
+
+[tool.ruff]
+extend-exclude = ["reference"]
+
+[tool.ruff.lint]
+select = ["E9", "F", "B"]
+ignore = ["B905"]

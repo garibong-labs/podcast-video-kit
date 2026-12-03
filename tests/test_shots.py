@@ -123,10 +123,15 @@ class Planning(unittest.TestCase):
                 self.assertEqual([row['code'] for row in issues], ['snippet_error'])
                 self.assertIn(message, issues[0]['message'])
 
-    @unittest.skipUnless(sys.platform.startswith('linux'), 'worker memory limit is Linux-only')
     def test_worker_memory_limit(self):
-        with self.assertRaisesRegex(ValueError, 'MemoryError'):
-            evaluate('bytearray(512 << 20)\n1', {})
+        if sys.platform.startswith('linux'):
+            with self.assertRaisesRegex(ValueError, 'MemoryError'):
+                evaluate('bytearray(512 << 20)\n1', {})
+        else:
+            import resource
+            inherited = list(resource.getrlimit(resource.RLIMIT_AS))
+            self.assertEqual(evaluate('import resource\nlist(resource.getrlimit(resource.RLIMIT_AS))', {}),
+                             inherited)
 
     def test_unreadable_worker_result_reports_snippet_error(self):
         for source in [

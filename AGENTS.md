@@ -10,5 +10,6 @@ This is a public local-first media CLI project. Read README.md and docs/roadmap.
 - Preserve complete narration and copy AAC on the master. Sample audio extraction is separate and must be disclosed.
 - Do not claim generic CLI, phoneme lip sync, full listening review, or 3D rendering until actually implemented/verified.
 - Default backend remains fast 2D. Benchmark representative samples before expensive renders. No automatic cloud/provider fallback, uploads, or downloads.
-- Extend standard-library tests with synthetic data. Run unittest and compileall before a PR. Use explicit file staging and inspect the staged diff, not git add .
+- Extend standard-library tests with synthetic data. Run Ruff, unittest, and compileall before a PR. Use explicit file staging and inspect the staged diff, not git add .
+- Ordinary PR commits get only the two quick jobs. Run the full local checks before pushing and do not rely on CI to find problems.
 - Keep episode-specific content external as the pipeline is generalized. Replace hardcoded teaching layout with measured reusable components, not more per-frame offsets.
