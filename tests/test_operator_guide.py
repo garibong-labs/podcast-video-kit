@@ -19,6 +19,7 @@ class OperatorGuide(unittest.TestCase):
         parsed = [(tag.strip(), json.loads(body)) for tag, body in examples]
         show, = [obj for tag, obj in parsed if not tag and 'portrait_a' in obj and 'script' not in obj]
         self.assertEqual(set(show['mouth_frames']), {'A', 'B'})
+        self.assertEqual(set(show['mouth_frame_fit']), {'B'})
         episode, = [obj for tag, obj in parsed if not tag and 'script' in obj]
         covered = {}
         with tempfile.TemporaryDirectory() as tmp:

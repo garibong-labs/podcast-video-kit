@@ -1,12 +1,12 @@
 """Shot-mode portrait preparation, window preflight and Pillow compositor."""
 from bisect import bisect_right
 from io import BytesIO
-from math import ceil
+from math import ceil, floor
 
 from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageFont, ImageOps
 
 from . import shot_layout as layout
-from .mouth import POSE_COUNT, mouth_level, read_portrait
+from .mouth import POSE_COUNT, mouth_level, parse_mouth_frame_fit, read_portrait
 from .problems import Problems, problem
 from .script_captions import merge_short_cues
 from .render import _ACCENT, _SILENCE_RMS, _Timeline, _gradient
@@ -27,6 +27,38 @@ def oriented(path):
         return ImageOps.exif_transpose(src).convert('RGBA')
 
 
+def visible_box(size):
+    """Source rectangle that the centred full-frame cover fit keeps."""
+    width, height = size
+    scale = max(layout.SIZE[0]/width, layout.SIZE[1]/height)
+    w, h = layout.SIZE[0]/scale, layout.SIZE[1]/scale
+    return (width-w)/2, (height-h)/2, (width+w)/2, (height+h)/2
+
+
+def _view_problems(speaker, image, bounds, face, mouth):
+    """Reject portraits whose face or mouth the full-frame hosts view would crop away."""
+    if image.width <= image.height:
+        return [problem('portrait_not_landscape',
+                        f'Portrait {speaker}: {image.width} x {image.height} is not landscape. '
+                        'The full-frame hosts view fills 16:9 and crops the rest', voice=speaker)]
+    left, top, right, bottom = visible_box(image.size)
+    # The cover fit crops at these fractional source coordinates without rounding them.
+    # The allowance only absorbs floating-point error in computing them.
+    eps = 1e-6
+    issues = []
+    x, y = face[0]*image.width, face[1]*image.height
+    if not (left-eps <= x <= right+eps and top-eps <= y <= bottom+eps):
+        issues.append(problem('host_outside_view', f'Portrait {speaker}: the face circle centre is outside '
+                              'the centred 16:9 area shown in the full-frame hosts view', voice=speaker, part='face'))
+    if mouth is not None:
+        l, t, r, b = (mouth.box[0]+bounds[0], mouth.box[1]+bounds[1], mouth.box[2]+bounds[0], mouth.box[3]+bounds[1])
+        if l < left-eps or t < top-eps or r > right+eps or b > bottom+eps:
+            issues.append(problem('host_outside_view', f'Portrait {speaker}: the mouth area is outside '
+                                  'the centred 16:9 area shown in the full-frame hosts view',
+                                  voice=speaker, part='mouth'))
+    return issues
+
+
 def _cover_mouth_box(image, bounds, mouth):
     """Visible part of the source mouth box after the centered full-frame cover fit."""
     w, h = layout.SIZE
@@ -34,29 +66,62 @@ def _cover_mouth_box(image, bounds, mouth):
     dx = (w-image.width*scale)/2 + bounds[0]*scale
     dy = (h-image.height*scale)/2 + bounds[1]*scale
     l, t, r, b = mouth.box
-    left, right = max(0, round(l*scale+dx)), min(w, round(r*scale+dx))
-    top, bottom = max(0, round(t*scale+dy)), min(h, round(b*scale+dy))
+
+    def span(low, high, size):
+        start, end = max(0, round(low)), min(size, round(high))
+        # A patch thinner than one output pixel can round to nothing. Keep the pixel that holds its midpoint.
+        if start == end and 0 <= (middle := (low+high)/2) < size:
+            start = floor(middle)
+            end = start+1
+        return start, end
+
+    left, right = span(l*scale+dx, r*scale+dx, w)
+    top, bottom = span(t*scale+dy, b*scale+dy, h)
     if left < right and top < bottom:
         return left, top, right, bottom
     return None
 
 
-def _inspection_row(speaker, samples, scores):
+SAMPLE_MAX = 240
+
+
+def _source_sample(pose, box):
+    """The composited mouth from the source portrait on the matte, reduced to fit the sheet."""
+    crop = pose.crop(box)
+    sample = Image.new('RGB', crop.size, layout.MUTED)
+    sample.paste(crop, mask=crop.getchannel('A'))
+    if (longest := max(sample.size)) > SAMPLE_MAX:
+        # Keep a thin patch at least one pixel across instead of rounding it away.
+        size = tuple(max(1, round(side*SAMPLE_MAX/longest)) for side in sample.size)
+        sample = sample.resize(size, Image.Resampling.LANCZOS)
+    return sample
+
+
+def _inspection_row(speaker, samples, scores, fit, full_frame=True):
     font = ImageFont.load_default()
-    labels = [f'{i}   tone {s.tone:.2f}   residual {s.residual:.2f}' for i, s in enumerate(scores)]
+
+    def score(name, value, limit):
+        return f'{name} {value:.2f}' + (f' > {limit:g}' if value > limit else '')
+
+    labels = [f'{i}   {score("tone", s.tone, fit.max_tone)}   {score("residual", s.residual, fit.max_residual)}'
+              for i, s in enumerate(scores)]
+    settings = fit.describe()
     width = 12 + max([ceil(font.getlength(label)) for label in labels]
                      + [img.width for img in samples if img is not None])
     height = max((img.height for img in samples if img is not None), default=20)
-    row = Image.new('RGB', (width*POSE_COUNT+24, height+64), '#262322')
+    row = Image.new('RGB', (max(width*POSE_COUNT, ceil(font.getlength(settings)))+24, height+82), '#262322')
     draw = ImageDraw.Draw(row)
-    draw.text((12, 6), f'Voice {speaker}   |   mouth at full hosts-view scale', fill='white')
+    view = 'mouth at full hosts-view scale' if full_frame else 'mouth in the source portrait (studio view)'
+    draw.text((12, 6), f'Voice {speaker}   |   {view}', fill='white')
+    # The effective ellipse and limits, so an override is visible to the person approving the frames.
+    draw.text((12, 24), settings, fill='white', font=font)
     for index, (sample, label) in enumerate(zip(samples, labels)):
         x = 12+index*width
         if sample is None:
-            draw.text((x, 30), 'Outside view', fill='white')
+            draw.text((x, 48), 'Outside view', fill='white')
         else:
-            row.paste(sample, (x, 28))
-        draw.text((x, height+34), label, fill='white', font=font)
+            row.paste(sample, (x, 46))
+        draw.text((x, height+52), label, fill='white', font=font)
     return row
 
 
@@ -66,6 +131,9 @@ class Hosts:
         self.accents = _ACCENT | cfg['hosts'].get('accent', {})
         self.circle, self.idle, self.wide = {}, {}, {}
         self.studio = None
+        # With a studio image configured, portraits never fill the frame, even if that image fails to decode.
+        self.full_frame = not args.studio_wide
+        self.frame_issues = []
         self.background = _gradient(layout.SIZE, layout.GRADIENT_TOP, layout.GRADIENT_BOTTOM)
         if args.studio_wide:
             try:
@@ -77,11 +145,12 @@ class Hosts:
         ImageDraw.Draw(self.mask).ellipse((0, 0, d-1, d-1), fill=255)
         check = Image.new('RGB', (2*d+80, 2*(d+50)), '#262322')
         frame_rows = []
+        fits = parse_mouth_frame_fit(cfg['mouth_frame_fit']) if 'mouth_frame_fit' in cfg else {}
         for slot, speaker in enumerate(self.order):
             try:
                 row = self.prepare(speaker, getattr(args, 'portrait_'+speaker.lower()),
                                    cfg['hosts']['face'][speaker], cfg.get('mouth_motion', {}).get(speaker),
-                                   cfg.get('mouth_frames', {}).get(speaker), check, slot)
+                                   cfg.get('mouth_frames', {}).get(speaker), fits.get(speaker), check, slot)
                 if row is not None:
                     frame_rows.append(row)
             except Problems as exc:
@@ -103,11 +172,20 @@ class Hosts:
             source = self.studio if self.studio is not None else self.wide[self.order[0]][0]
             self.background = ImageEnhance.Brightness(
                 source.filter(ImageFilter.GaussianBlur(layout.BLUR))).enhance(layout.BRIGHTNESS)
+        # Poses over a ring limit stay on the sheet for inspection. They still block the render.
+        issues.extend(self.frame_issues)
 
-    def prepare(self, speaker, path, face, motion, frames, check, slot):
-        image, bounds, mouth = read_portrait(path, motion, speaker, frames)
+    def prepare(self, speaker, path, face, motion, frames, fit, check, slot):
+        image, bounds, mouth = read_portrait(path, motion, speaker, frames, fit, strict=False)
         box = face_box(image, face)
-        sample_box = _cover_mouth_box(image, bounds, mouth) if frames else None
+        if self.full_frame and (view_issues := _view_problems(speaker, image, bounds, face, mouth)):
+            raise Problems([*(mouth.issues if frames else []), *view_issues])
+        if frames:
+            self.frame_issues.extend(mouth.issues)
+        # A studio image replaces the full-frame portrait, which may then crop the mouth away.
+        # Inspect the composited source there, so every pose stays visible on the sheet.
+        sample_box = _cover_mouth_box(image, bounds, mouth) if frames and self.full_frame else None
+        source_box = tuple(v+bounds[i % 2] for i, v in enumerate(mouth.box)) if frames else None
         samples = []
         cropped = image.crop(bounds)
         circles, wides = [], []
@@ -120,14 +198,16 @@ class Hosts:
             matte = Image.new('RGB', tile.size, layout.MUTED)
             matte.paste(tile, mask=tile.getchannel('A'))
             circles.append(matte)
-            if self.studio is None or frames:
+            if self.studio is None or (frames and self.full_frame):
                 cover = ImageOps.fit(pose, layout.SIZE, method=Image.Resampling.LANCZOS)
                 wide = self.background.copy()
                 wide.paste(cover, mask=cover.getchannel('A'))
                 if self.studio is None:
                     wides.append(wide)
-                if frames:
-                    samples.append(wide.crop(sample_box) if sample_box else None)
+            if frames and self.full_frame:
+                samples.append(wide.crop(sample_box) if sample_box else None)
+            elif frames:
+                samples.append(_source_sample(pose, source_box))
         self.circle[speaker] = circles
         self.wide[speaker] = wides
         self.idle[speaker] = ImageEnhance.Brightness(circles[0]).enhance(layout.DIM)
@@ -139,13 +219,16 @@ class Hosts:
             l, t, r, b = mouth.box
             draw.rectangle((bounds[0]+l, bounds[1]+t, bounds[0]+r, bounds[1]+b),
                            outline='#ffdf57', width=weight)
+        if self.full_frame:
+            # The part of the portrait that the full-frame hosts view shows.
+            draw.rectangle(visible_box(image.size), outline='white', width=weight)
         original = ImageOps.contain(image, (d, d))
         y = slot*(d+50)+28
         check.paste(original, (12+(d-original.width)//2, y+(d-original.height)//2), original)
         check.paste(circles[0], (d+46, y), self.mask)
         ImageDraw.Draw(check).text((12, y-20), f'Voice {speaker}   |   landmarks and screen crop', fill='white')
         if frames:
-            return _inspection_row(speaker, samples, mouth.scores)
+            return _inspection_row(speaker, samples, mouth.scores, mouth.fit, self.full_frame)
 
     def draw(self, material, active, level, recent=None):
         if material is None:
@@ -237,7 +320,8 @@ class ShotRenderer:
         self.turns = _Timeline.build('turns', timed_turns)
         self.speaking = _Timeline.build('turns', speaking_intervals(timed_turns, unmatched))
         self.cues = _Timeline.build('cues', cues)
-        invalid_hosts = any(p['code'] != 'unknown_key' and p.get('field') in ('hosts', 'mouth_motion', 'mouth_frames')
+        invalid_hosts = any(p['code'] != 'unknown_key'
+                            and p.get('field') in ('hosts', 'mouth_motion', 'mouth_frames', 'mouth_frame_fit')
                             for p in issues)
         self.hosts = None if invalid_hosts else Hosts(args, cfg, issues)
         self.material = layout.Material(font, args.code_font, cfg, outputs)

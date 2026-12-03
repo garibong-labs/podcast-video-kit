@@ -388,14 +388,17 @@ class PlanningTests(unittest.TestCase):
             for name in ('a.png', 'b.png', *frames):
                 portrait.save(root/name)
             portrait.resize((80, 100)).save(root/'small.png')
+            Image.new('RGB', (90, 100), (214, 154, 116)).save(root/'tinted.png')
             settings = args | dict(whisper_model=model.name, font=font.name, preview=1,
                                    mouth_motion={'A': [.5, .6, .29]})
+            strict = dict(mouth_frame_fit={'A': {'max_tone': 5}})
             with patch('podcast_video_kit.__main__.duration_wav', return_value=1), \
                     patch('podcast_video_kit.__main__.command') as command:
-                for bad, code in (('small.png', 'mouth_frame_size'), ('absent.png', 'invalid_image')):
+                for bad, code, extra in (('small.png', 'mouth_frame_size', {}), ('absent.png', 'invalid_image', {}),
+                                         ('tinted.png', 'mouth_frame_misaligned', strict)):
                     poses = {'A': [frames[0], bad, *frames[2:]]}
                     with self.subTest(frame=bad), contextlib.redirect_stderr(io.StringIO()) as error:
-                        self.assertEqual(run_episode(root, settings, output='render', mouth_frames=poses), 1)
+                        self.assertEqual(run_episode(root, settings, output='render', mouth_frames=poses, **extra), 1)
                         self.assertIn(f'{code}: mouth_frames.A[1]', error.getvalue())
                 command.assert_not_called()
             self.assertFalse((root/'render').exists())

@@ -160,6 +160,7 @@ def make_video(args, directory, config, turns, cues, scenes, duration, font, unm
                             cues, scenes, fps=FPS,
                             unmatched_words=unmatched_words, mouth_motion=config.get('mouth_motion'),
                             mouth_frames=config.get('mouth_frames'),
+                            mouth_frame_fit=config.get('mouth_frame_fit'),
                             frame_window=range(first, last) if preview else None, time_origin=origin,
                             caption_lines=2 if args.caption_text == 'script' else None)
     audio = directory / 'audio.m4a'
@@ -211,10 +212,12 @@ def build(args, cfg):
     duration = duration_wav(args.narration)
     if args.preview:
         _render_window(args, duration)
-    points = {}
+    points, fits = {}, {}
     if 'mouth_motion' in cfg and not shot_mode:
-        from .mouth import parse_mouth_motion
+        from .mouth import parse_mouth_frame_fit, parse_mouth_motion
         points = parse_mouth_motion(cfg['mouth_motion'])
+        if 'mouth_frame_fit' in cfg:
+            fits = parse_mouth_frame_fit(cfg['mouth_frame_fit'])
     font = args.font or Path(os.environ.get('PVK_FONT', str(MAC_FONT)))
     if not args.plan_only and not shot_mode:
         from .render import _read_portrait, load_font
@@ -222,7 +225,7 @@ def build(args, cfg):
         load_font(font)
         for speaker, portrait in (('A', args.portrait_a), ('B', args.portrait_b)):
             _read_portrait(portrait, points.get(speaker), speaker,
-                           (cfg.get('mouth_frames') or {}).get(speaker))
+                           (cfg.get('mouth_frames') or {}).get(speaker), fits.get(speaker))
     out = args.output
     out.mkdir(mode=0o700, parents=True, exist_ok=False)
     args.created_output = True

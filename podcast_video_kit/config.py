@@ -11,7 +11,8 @@ import re
 
 _REQUIRED_PATHS = ('script', 'narration', 'portrait_a', 'portrait_b', 'output')
 _OPTIONAL_PATHS = ('words_json', 'whisper_model', 'font', 'code_font', 'studio_wide')
-_PRESENTATION = ('title', 'scenes', 'mouth_motion', 'mouth_frames', 'shots', 'snippets', 'data', 'hosts')
+_PRESENTATION = ('title', 'scenes', 'mouth_motion', 'mouth_frames', 'mouth_frame_fit', 'shots', 'snippets', 'data',
+                 'hosts')
 _KEYS = frozenset(_REQUIRED_PATHS + _OPTIONAL_PATHS + _PRESENTATION + (
     'section', 'language', 'timing_mode', 'preview', 'preview_start', 'plan_only', 'preview_turns', 'storyboard', 'show', 'caption_text',
 ))
@@ -90,7 +91,7 @@ def load_config(path: Path, *, diagnostics=None):
     paths = {}
     origins = {}
     if 'show' in data:
-        allowed = {'portrait_a', 'portrait_b', 'mouth_motion', 'mouth_frames', 'hosts', 'studio_wide',
+        allowed = {'portrait_a', 'portrait_b', 'mouth_motion', 'mouth_frames', 'mouth_frame_fit', 'hosts', 'studio_wide',
                    'font', 'code_font', 'section', 'language'}
         try:
             show_path = path.parent / _path(data['show'], 'show')
@@ -189,6 +190,15 @@ def load_config(path: Path, *, diagnostics=None):
                                  _path(name, f'mouth_frames.{voice}[{i}]') for i, name in enumerate(files)]
         except ValueError as exc:
             issues.append(problem('invalid_field', exc, field='mouth_frames'))
+    if 'mouth_frame_fit' in cfg:
+        from .mouth import parse_mouth_frame_fit
+        try:
+            frames = cfg.get('mouth_frames')
+            for voice in parse_mouth_frame_fit(cfg['mouth_frame_fit']):
+                if not isinstance(frames, dict) or voice not in frames:
+                    raise ValueError(f'mouth_frame_fit.{voice} requires mouth_frames.{voice}')
+        except ValueError as exc:
+            issues.append(problem('invalid_field', exc, field='mouth_frame_fit'))
     if issues and diagnostics is not None and 'shots' in cfg and not fatal_settings:
         # Continue checking independent anchors and visuals using valid fields only.
         from .shots import inspectable_config

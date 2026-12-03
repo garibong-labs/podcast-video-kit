@@ -137,7 +137,7 @@ class EpisodeFixture(unittest.TestCase):
         self.config = root/'episode.json'
         params = cli_fixture(root, ['Script', 'A: Add one now', 'B: Again'])
         for speaker, color in [('a', '#ac5555'), ('b', '#547ca3')]:
-            Image.new('RGB', (130, 145), color).save(root/f'{speaker}.png')
+            Image.new('RGB', (160, 130), color).save(root/f'{speaker}.png')
         with wave.open(str(root/'narration.wav'), 'wb') as wav:
             wav.setparams((1, 2, 24_000, 0, 'NONE', 'not compressed'))
             wav.writeframes(b'\x00\x10'*24_000)
@@ -524,13 +524,13 @@ class EpisodeFixture(unittest.TestCase):
         self.assertFalse((folder/'storyboard.png').exists())
 
     def test_face_bounds_exif_mouth_poses_live_ring_and_transition_pixels(self):
-        source = Image.new('RGBA', (130,160), '#aa6040')
+        source = Image.new('RGBA', (160,130), '#aa6040')
         draw = ImageDraw.Draw(source)
-        draw.rectangle((52,82,78,87), fill='black')
+        draw.rectangle((67,66,93,71), fill='black')
         tagged = Image.Exif()
         tagged[274] = 6
         source.transpose(Image.Transpose.ROTATE_90).save(self.root/'a.png', exif=tagged)
-        self.assertEqual(face_box(source, [.5,.5,.4]), (13,28,117,132))
+        self.assertEqual(face_box(source, [.5,.5,.4]), (16,1,144,129))
         with self.assertRaises(ValueError):
             face_box(source, [.5,.1,.4])
         self.cfg['mouth_motion'] = {'A':[.5,.53,.2]}

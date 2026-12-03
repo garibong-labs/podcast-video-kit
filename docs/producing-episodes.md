@@ -6,6 +6,8 @@ Work in the checkout with the environment from the README activated. Keep the so
 
 Look at the two EXIF-oriented portraits and the episode's voice descriptions. Assign the portrait depicting voice A to `portrait_a` and the one depicting voice B to `portrait_b`. Historical filenames can carry the opposite visual letters. A filename alone cannot establish the speaker. Set `hosts.order` to the voice IDs in left-to-right screen order.
 
+Use landscape portraits, as close to 16:9 as you can. The hosts view fills the frame with the current speaker's portrait, scaled to cover 16:9 and cropped around its centre. A portrait or square image stops with `portrait_not_landscape`. The centre of the face circle and the whole mouth area must lie inside that centred 16:9 area, or the run stops with `host_outside_view`. Neither check applies when the show sets `studio_wide`, because that image replaces the full-frame portrait.
+
 Measure the original images including transparent margins. For `hosts.face`, divide the face center's x and the desired circle radius by image width and its y by image height. The full circle must fit. For `mouth_motion`, divide mouth center x and lip-corner distance by width and mouth center y by height. Omit mouth motion for a still portrait. These synthetic measurements illustrate the format.
 
 ```json
@@ -20,11 +22,12 @@ Measure the original images including transparent margins. For `hosts.face`, div
   "mouth_frames": {
     "A": ["mouth/A_0.png", "mouth/A_1.png", "mouth/A_2.png", "mouth/A_3.png"],
     "B": ["mouth/B_0.png", "mouth/B_1.png", "mouth/B_2.png", "mouth/B_3.png"]
-  }
+  },
+  "mouth_frame_fit": {"B": {"radii": [1.0, 0.8]}}
 }
 ```
 
-Save this as `private/show.json` with your own measurements. Confirm the voice labels, face circles, lip boxes and resulting crops by eye in `hosts-check.png` from the first storyboard. Correct shared measurements in the show and repeat in a new output directory. An episode may also inherit `font`, `code_font`, `hosts.accent`, `studio_wide`, `section` and `language`. Declare each shared field once.
+Save this as `private/show.json` with your own measurements. Confirm the voice labels, face circles, lip boxes and resulting crops by eye in `hosts-check.png` from the first storyboard. The white outline on each portrait is the 16:9 area the hosts view shows. Correct shared measurements in the show and repeat in a new output directory. An episode may also inherit `font`, `code_font`, `hosts.accent`, `studio_wide`, `section` and `language`. Declare each shared field once.
 
 ### Make and check mouth frames
 
@@ -32,9 +35,11 @@ Prepare the four optional poses once per voice and reuse them across episodes. S
 
 Match the source canvas, pixel mode and EXIF orientation. If the editor needs a square, crop the whole head and headphones, record the pixel bounds, then resize only the edited crop to its original size and paste it back at the same offset. Keep the prompts and source crops private. Save the four paths relative to the manifest that declares them. Each voice with frames also needs its own `mouth_motion` landmark.
 
-Small differences in generated skin colour can flicker as the speaker changes poses. The CLI estimates the colour cast from nearby skin, excluding large changes around the lips. It subtracts that cast and pastes the mouth through a feathered ellipse with radii of 0.95 lip widths horizontally and 0.60 vertically, centred 0.10 lip widths below the landmark.
+Small differences in generated skin colour can flicker as the speaker changes poses. The CLI estimates the colour cast from nearby skin, excluding large changes around the lips. It subtracts that cast and pastes the mouth through a feathered ellipse. By default its radii are 0.95 lip widths horizontally and 0.60 vertically, centred 0.10 lip widths below the landmark.
 
-Run a storyboard and inspect the four labeled crops in `hosts-check.png` at 100%. Under each crop, **tone** is the mean absolute colour correction in the surrounding ring (limit 14), and **residual** is the remaining ring error (limit 3.2). Both use a 0–255 scale. Check the mouth corners, lip shading and increasing openness even when both scores pass. A smooth ring can hide a shift. Preview a passage with both voices and a pause to check the surrounding skin as the poses switch.
+Run a storyboard and inspect the four labeled crops in `hosts-check.png` at 100%. They show the composited mouth as the full-frame hosts view draws it. With `studio_wide` they come from the source portrait instead, because that view is not used. Under each crop, **tone** is the mean absolute colour correction in the surrounding ring (default limit 14), and **residual** is the remaining ring error (default limit 3.2). Both use a 0–255 scale. Check the mouth corners, lip shading and increasing openness even when both scores pass. A smooth ring can hide a shift. Preview a passage with both voices and a pause to check the surrounding skin as the poses switch.
+
+The ellipse and both limits were measured on one pair of portraits. A show in another drawing style can override them per voice with `mouth_frame_fit`, as voice B does above. Set only what must change: `radii` (`[horizontal, vertical]` in lip widths), `center_y` (lip widths below the landmark), `max_tone` and `max_residual`. Widen the ellipse when an open mouth is cut off at its edge. A pose over a limit stops the run with `mouth_frame_misaligned`, but `hosts-check.png` is still written and marks the failing score with its limit, for example `tone 16.20 > 14`. Raise a limit only after the user has looked at that pose on the sheet and accepted it. Do not raise a limit to get a rejected frame through. The sheet prints each voice's effective ellipse and limits and names every override, so the user sees them when approving the frames.
 
 ## Workflow
 
@@ -267,7 +272,9 @@ Use `shot`, `step` (zero means opening state), `turn`, `phrase`, absolute `time`
 | `invalid_image` | The optional studio image cannot be decoded | Check its path and local image file. |
 | `invalid_portrait` | Portrait decode, face crop or lip calibration failed | Check the oriented image, transparency and normalized coordinates. |
 | `mouth_frame_size` | The frame's source dimensions, mode or EXIF orientation differs from the portrait | Export the frame in matching geometry and mode and preserve its orientation. |
-| `mouth_frame_misaligned` | The frame exceeds a ring limit for tone or residual | Use the reported voice, zero-based index, measure and value. For tone, check lighting and skin colour. For residual, compare crop position, contours, texture and transparency against the original. |
+| `mouth_frame_misaligned` | The frame exceeds a ring limit for tone or residual | Use the reported voice, zero-based index, measure, value and limit. For tone, check lighting and skin colour. For residual, compare crop position, contours, texture and transparency against the original. Change a limit in `mouth_frame_fit` only with the user's approval of that frame. |
+| `portrait_not_landscape` | A portrait is not wider than it is tall and no `studio_wide` is set | Use a landscape portrait, ideally 16:9, and measure the face circle and mouth again. |
+| `host_outside_view` | The face circle's centre or the mouth area falls outside the centred 16:9 area of the full-frame hosts view | Check `part` (`face` or `mouth`). Use a portrait with the head nearer the middle, or one closer to 16:9. |
 | `invalid_font` | The selected text or code font cannot load | Point to a readable local font file. |
 | `card_overflow` | Material exceeds its allocated space at minimum size | Split or shorten script-backed material and review the full-size state. |
 | `occlusion` | Material pixels intersect a host circle or ring | Rework the affected state to reduce its extent, then inspect the storyboard. |
