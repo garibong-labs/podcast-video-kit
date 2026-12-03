@@ -11,7 +11,7 @@ import re
 
 _REQUIRED_PATHS = ('script', 'narration', 'portrait_a', 'portrait_b', 'output')
 _OPTIONAL_PATHS = ('words_json', 'whisper_model', 'font', 'code_font', 'studio_wide')
-_PRESENTATION = ('title', 'scenes', 'mouth_motion', 'shots', 'snippets', 'data', 'hosts')
+_PRESENTATION = ('title', 'scenes', 'mouth_motion', 'mouth_frames', 'shots', 'snippets', 'data', 'hosts')
 _KEYS = frozenset(_REQUIRED_PATHS + _OPTIONAL_PATHS + _PRESENTATION + (
     'section', 'language', 'timing_mode', 'preview', 'preview_start', 'plan_only', 'preview_turns', 'storyboard', 'show', 'caption_text',
 ))
@@ -90,7 +90,7 @@ def load_config(path: Path, *, diagnostics=None):
     paths = {}
     origins = {}
     if 'show' in data:
-        allowed = {'portrait_a', 'portrait_b', 'mouth_motion', 'hosts', 'studio_wide',
+        allowed = {'portrait_a', 'portrait_b', 'mouth_motion', 'mouth_frames', 'hosts', 'studio_wide',
                    'font', 'code_font', 'section', 'language'}
         try:
             show_path = path.parent / _path(data['show'], 'show')
@@ -174,6 +174,21 @@ def load_config(path: Path, *, diagnostics=None):
             parse_mouth_motion(cfg['mouth_motion'])
         except ValueError as exc:
             issues.append(problem('invalid_field', exc, field='mouth_motion'))
+    if 'mouth_frames' in cfg:
+        from .mouth import POSE_COUNT
+        frames = cfg['mouth_frames']
+        try:
+            if not isinstance(frames, dict) or not frames or frames.keys() - {'A', 'B'}:
+                raise ValueError('mouth_frames must map A and/or B to frame paths')
+            for voice, files in frames.items():
+                if not isinstance(files, list) or len(files) != POSE_COUNT:
+                    raise ValueError(f'mouth_frames.{voice} needs exactly four frame paths')
+                if not isinstance(cfg.get('mouth_motion'), dict) or voice not in cfg['mouth_motion']:
+                    raise ValueError(f'mouth_frames.{voice} requires mouth_motion.{voice}')
+                frames[voice] = [origins.get('mouth_frames', path.parent) /
+                                 _path(name, f'mouth_frames.{voice}[{i}]') for i, name in enumerate(files)]
+        except ValueError as exc:
+            issues.append(problem('invalid_field', exc, field='mouth_frames'))
     if issues and diagnostics is not None and 'shots' in cfg and not fatal_settings:
         # Continue checking independent anchors and visuals using valid fields only.
         from .shots import inspectable_config

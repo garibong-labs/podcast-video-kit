@@ -65,9 +65,19 @@ Add `mouth_motion` to `episode.json` to animate one or both portraits. These are
 
 Replace the sample values with measurements from each portrait. Open the original image as displayed after EXIF rotation or mirroring, including any transparent margins. Divide the mouth center's horizontal pixel position by the image width, its vertical position by the image height, and the distance between the lip corners by the image width. Values must be between 0 and 1, and the lip area must fit inside the portrait. Omit a speaker to leave that portrait still, or omit the entire field to keep the default behavior. This field can coexist with `title` and `scenes` in the same file.
 
-The renderer stretches a small region of the original portrait and adds a shaded inner-mouth opening. The current speaker's audio level selects a cached pose; during silence, unmatched speech, and the other speaker's turn, the portrait returns to the original image. This is not phoneme lip sync. Set a short `preview` with both speakers and a pause to check the landmarks before rendering the whole episode. Keep episode-specific calibration private.
+For a voice with landmarks alone, the renderer stretches a small region of the original portrait and adds a shaded inner-mouth opening. The current speaker's audio level selects a cached pose; during silence, unmatched speech, and the other speaker's turn, the portrait returns to the original image. This is not phoneme lip sync. Set a short `preview` with both speakers and a pause to check the landmarks before rendering the whole episode. Keep episode-specific calibration private.
 
-If the dark inner-mouth opening extends past the corners of the lips during speech, keep `x` and `y` fixed and reduce the third value (`width`) for that portrait. Re-render the same excerpt into a fresh output directory and check a close-up while the speaker is talking. Adjust each portrait separately: a mouth viewed at an angle can look narrower than a front-facing mouth.
+For procedural poses, if the dark inner-mouth opening extends past the corners of the lips during speech, keep `x` and `y` fixed and reduce the third value (`width`) for that portrait. Re-render the same excerpt into a fresh output directory and check a close-up while the speaker is talking. Adjust each portrait separately: a mouth viewed at an angle can look narrower than a front-facing mouth.
+
+### Pre-drawn mouth frames
+
+Set `mouth_frames` in the show or directly in the episode. Give each configured voice four portrait paths in order. For example, `"mouth_frames": {"A": ["mouth/A_0.png", "mouth/A_1.png", "mouth/A_2.png", "mouth/A_3.png"]}` uses edited frames for voice A and requires `mouth_motion.A`. Paths resolve relative to the declaring file. Frame 0 is the listening pose during silence, unmatched speech and the other voice’s turn. Increasing speech levels select frames 1 through 3. The renderer caches the poses in each portrait view.
+
+Frames must match the portrait's stored dimensions, pixel mode and EXIF orientation (`mouth_frame_size`). The renderer estimates the smooth RGB difference between each frame and its portrait from pixels around the mouth. It excludes large changes and their neighbours so the opening and lip shading do not bias that estimate. Subtracting the estimate keeps skin colour consistent when poses switch.
+
+The compositing ellipse has horizontal and vertical radii of 0.95 and 0.60 lip widths. Its centre sits 0.10 lip widths below the landmark to clear the nose shadow. The inner 85% of each radius is opaque, and the edge feathers into the portrait. Pixels outside the ellipse and the portrait's alpha stay intact.
+
+Each frame has two scores in the ring extending 20% beyond the ellipse, in 8-bit channel units. **Tone** measures the mean absolute colour correction (limit 14). **Residual** measures remaining differences after correction (limit 3.2), taking the larger of the premultiplied RGB and alpha mean absolute errors. Exceeding either limit stops the render with `mouth_frame_misaligned`. A ring of smooth skin can conceal a displaced mouth even at a low residual. Check the lip positions and shading in the storyboard’s `hosts-check.png`. [Show setup and frame preparation](producing-episodes.md#make-and-check-mouth-frames)
 
 ## Optional concept cards
 
@@ -91,7 +101,7 @@ Turn numbers are 1-based. Each range must cover at least two seconds after align
 
 ## Shared show settings
 
-Set `"show": "../show.json"` in the episode to reuse the two portraits and their calibration. A show accepts `portrait_a`, `portrait_b`, `mouth_motion`, `hosts`, `studio_wide`, `font`, `code_font`, `section`, and `language`. Each path resolves relative to the file that declares it. Declare each shared key in only one file. Episode settings such as `script`, `narration`, timing source, and `output` belong in the episode.
+Set `"show": "../show.json"` in the episode to reuse the two portraits and their calibration. A show accepts `portrait_a`, `portrait_b`, `mouth_motion`, `mouth_frames`, `hosts`, `studio_wide`, `font`, `code_font`, `section`, and `language`. Each path resolves relative to the file that declares it. Declare each shared key in only one file. Episode settings such as `script`, `narration`, timing source, and `output` belong in the episode.
 
 In shots mode set `hosts.face.A` and `hosts.face.B` to measured triples `[x, y, radius]` for their respective portraits. Use the original EXIF-oriented image, including its transparent margins. Divide the center x and radius by image width and the center y by image height. The circle must fit inside the image. The file called `portrait_a` always depicts the speaker of voice A, regardless of its historical asset name. Set `hosts.order` to the left-to-right voice IDs (default `["A", "B"]`). The optional `hosts.accent` object accepts a `"#rrggbb"` ring color per voice. Inspect the mouth and face overlays in `hosts-check.png` when calibrating a new show.
 

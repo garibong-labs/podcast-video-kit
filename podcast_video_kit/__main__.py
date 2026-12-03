@@ -159,6 +159,7 @@ def make_video(args, directory, config, turns, cues, scenes, duration, font, unm
                             config.get('title', 'Podcast'), [t for t in turns if t['start'] is not None],
                             cues, scenes, fps=FPS,
                             unmatched_words=unmatched_words, mouth_motion=config.get('mouth_motion'),
+                            mouth_frames=config.get('mouth_frames'),
                             frame_window=range(first, last) if preview else None, time_origin=origin,
                             caption_lines=2 if args.caption_text == 'script' else None)
     audio = directory / 'audio.m4a'
@@ -220,7 +221,8 @@ def build(args, cfg):
 
         load_font(font)
         for speaker, portrait in (('A', args.portrait_a), ('B', args.portrait_b)):
-            _read_portrait(portrait, points.get(speaker), speaker)
+            _read_portrait(portrait, points.get(speaker), speaker,
+                           (cfg.get('mouth_frames') or {}).get(speaker))
     out = args.output
     out.mkdir(mode=0o700, parents=True, exist_ok=False)
     args.created_output = True
