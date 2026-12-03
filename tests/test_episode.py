@@ -375,6 +375,31 @@ class PlanningTests(unittest.TestCase):
                     self.assertEqual(run_episode(root, args, font=path.name, plan_only=True, output=out.name), 0)
                     self.assertTrue((out/'plan.json').is_file())
 
+    def test_bad_mouth_frame_fails_before_whisper_and_leaves_output_untouched(self):
+        from PIL import Image, ImageFont
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            args = cli_fixture(root, ['Script', 'A: Red'])
+            model, font = root/'model.pt', root/'font.ttf'
+            model.touch()
+            font.write_bytes(ImageFont.load_default(size=16).font_bytes)
+            portrait = Image.new('RGB', (90, 100), (204, 144, 106))
+            frames = [f'frame{i}.png' for i in range(4)]
+            for name in ('a.png', 'b.png', *frames):
+                portrait.save(root/name)
+            portrait.resize((80, 100)).save(root/'small.png')
+            settings = args | dict(whisper_model=model.name, font=font.name, preview=1,
+                                   mouth_motion={'A': [.5, .6, .29]})
+            with patch('podcast_video_kit.__main__.duration_wav', return_value=1), \
+                    patch('podcast_video_kit.__main__.command') as command:
+                for bad, code in (('small.png', 'mouth_frame_size'), ('absent.png', 'invalid_image')):
+                    poses = {'A': [frames[0], bad, *frames[2:]]}
+                    with self.subTest(frame=bad), contextlib.redirect_stderr(io.StringIO()) as error:
+                        self.assertEqual(run_episode(root, settings, output='render', mouth_frames=poses), 1)
+                        self.assertIn(f'{code}: mouth_frames.A[1]', error.getvalue())
+                command.assert_not_called()
+            self.assertFalse((root/'render').exists())
+
     def test_long_script_is_rejected_before_whisper_in_plan_and_preview(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

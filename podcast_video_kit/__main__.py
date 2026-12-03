@@ -221,7 +221,8 @@ def build(args, cfg):
 
         load_font(font)
         for speaker, portrait in (('A', args.portrait_a), ('B', args.portrait_b)):
-            _read_portrait(portrait, points.get(speaker), speaker)
+            _read_portrait(portrait, points.get(speaker), speaker,
+                           (cfg.get('mouth_frames') or {}).get(speaker))
     out = args.output
     out.mkdir(mode=0o700, parents=True, exist_ok=False)
     args.created_output = True
