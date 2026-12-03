@@ -313,7 +313,7 @@ def finalize_captions(cues, font, regions):
 
 
 class ShotRenderer:
-    def __init__(self, args, cfg, font, turns, cues, unmatched, states, outputs, window, issues):
+    def __init__(self, args, cfg, font, turns, cues, unmatched, states, outputs, window, issues, folds=None):
         self.states = states
         self.starts = [s['start'] for s in states]
         timed_turns = [dict(t, number=i) for i,t in enumerate(turns, 1) if t['start'] is not None]
@@ -324,7 +324,7 @@ class ShotRenderer:
                             and p.get('field') in ('hosts', 'mouth_motion', 'mouth_frames', 'mouth_frame_fit')
                             for p in issues)
         self.hosts = None if invalid_hosts else Hosts(args, cfg, issues)
-        self.material = layout.Material(font, args.code_font, cfg, outputs)
+        self.material = layout.Material(font, args.code_font, cfg, outputs, folds)
         for field, load in [('font', self.material._font), ('code_font', self.material.mono)]:
             try:
                 load(layout.CODE_MIN)
@@ -344,6 +344,8 @@ class ShotRenderer:
         ImageDraw.Draw(self.card_base).rounded_rectangle(layout.CARD, layout.RADIUS, fill=layout.PAPER)
 
         font_errors = {p['field'] for p in issues if p['code'] == 'invalid_font'}
+        invalid_states = {(p.get('shot'), p.get('step')) for p in issues
+                          if p['code'] in ('snippet_error', 'invalid_field')}
         a, b = window
         for i, state in enumerate(states):
             start, end = state['start'], state['end']
@@ -358,6 +360,8 @@ class ShotRenderer:
             # A failed evaluation was already reported with its source anchor.
             name = state['actions'].get('swap_snippet', state['visual'].get('snippet'))
             if state['visual']['type'] == 'trace' and name not in outputs:
+                continue
+            if 'fold_step' in state['actions'] and (state['shot'], state['step']) in invalid_states:
                 continue
             if font_errors:
                 continue

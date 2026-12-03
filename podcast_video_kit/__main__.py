@@ -255,7 +255,10 @@ def build(args, cfg):
     if shot_mode:
         from .shots import evaluate_shots, locate_problems, resolve_shots, states
         plan['shots'] = resolve_shots(cfg['shots'], aligned, character_start_times(words, match_data), issues, unspoken)
-        plan['snippet_outputs'] = evaluate_shots(cfg, issues)
+        folds = {}
+        plan['snippet_outputs'] = evaluate_shots(cfg, issues, folds)
+        if folds:
+            plan['snippet_folds'] = folds
         locate_problems(issues, plan['shots'])
         shot_states = states(plan['shots'], float(duration))
     if shot_mode or args.caption_text == 'script':
@@ -293,7 +296,7 @@ def build(args, cfg):
             if not args.storyboard:
                 _validate_cue_frames(cues, first, last, offset, end, float(offset) if args.preview_turns else 0, issues)
             renderer = ShotRenderer(args, cfg, font, aligned, cues, unmatched_words,
-                shot_states, plan['snippet_outputs'], (float(offset), float(end)), issues)
+                shot_states, plan['snippet_outputs'], (float(offset), float(end)), issues, folds=folds)
             extra = (renderer,)
             if issues:
                 raise Problems(issues)

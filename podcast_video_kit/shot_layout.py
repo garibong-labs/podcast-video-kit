@@ -106,6 +106,12 @@ def occlusion(layer):
     return Image.composite(ink, Image.new('RGB', SIZE), _host_mask()).getbbox()
 
 
+def input_arrow(draw, source, target):
+    y = OUTPUT_Y-ARROW_HEAD
+    draw.line((source, INPUT_Y+BOX_H+ARROW_HALF, target, y), fill=MUTED, width=ARROW_STROKE)
+    draw.polygon([(target,y), (target-ARROW_HALF,y-ARROW_HEAD), (target+ARROW_HALF,y-ARROW_HEAD)], fill=MUTED)
+
+
 class CaptionFitter(TextFitter):
     def __init__(self, font):
         self._font_path = font
@@ -118,11 +124,12 @@ class CaptionFitter(TextFitter):
 
 
 class Material(CaptionFitter):
-    def __init__(self, font, code_font, cfg, outputs):
+    def __init__(self, font, code_font, cfg, outputs, folds=None):
         super().__init__(font)
         self.snippets = cfg.get('snippets', {})
         self.data = cfg.get('data', {})
         self.outputs = outputs
+        self.folds = folds or {}
         self.mono = lru_cache(maxsize=40)(code_typeface(code_font, font))
 
     def label(self, draw, text, x, y, width, height, size=CODE_SIZE, mono=False):
@@ -195,15 +202,16 @@ class Material(CaptionFitter):
                     baseline = y + row_h - UNDERLINE_WIDTH
                     draw.line((left, baseline, left+font.getlength(token), baseline), fill=INK, width=UNDERLINE_WIDTH)
 
-    def boxes(self, draw, labels, y, fill, kept=None):
-        width = len(labels)*(BOX_W+GAP)-GAP
+    def boxes(self, draw, labels, y, fills, kept=None, row_size=None):
+        slots = len(labels) if row_size is None else row_size
+        width = slots*(BOX_W+GAP)-GAP
         if width > CONTENT_RIGHT-CONTENT_LEFT:
             raise ValueError('Value row is wider than the card')
         centers = []
         for i, label in enumerate(labels):
             x = (SIZE[0]-width)//2 + i*(BOX_W+GAP)
             box = (x, y, x+BOX_W-1, y+BOX_H-1)
-            draw.rounded_rectangle(box, BOX_RADIUS, fill=SAME if kept is not None and i in kept else fill,
+            draw.rounded_rectangle(box, BOX_RADIUS, fill=fills[i],
                                    outline=MUTED, width=BOX_BORDER)
             self.label(draw, label, x+BOX_W//2, y+BOX_H//2, BOX_W-2*BOX_PAD_X, BOX_H-2*BOX_PAD_Y, mono=True)
             if kept is not None and i not in kept:
@@ -214,6 +222,24 @@ class Material(CaptionFitter):
             self.label(draw, '[]', SIZE[0]//2, y+BOX_H//2, BOX_W, BOX_H, mono=True)
         return centers
 
+    def fold(self, draw, inputs, record, actions):
+        step = actions['fold_step']
+        current_input = step-1 if record['initial'] else step
+        fills = [SAME if i < current_input else HIGHLIGHT if i == current_input else BOX_FILL
+                 for i in range(len(inputs))]
+        sources = self.boxes(draw, [repr(v) for v in inputs], INPUT_Y, fills)
+        accumulators = record['accumulators']
+        labels, changed = format_values(accumulators[:step+1], actions.get('display'))
+        targets = self.boxes(draw, labels, OUTPUT_Y, [BOX_FILL]*step + [HIGHLIGHT], row_size=len(accumulators))
+        y = OUTPUT_Y + BOX_H//2
+        for left, right in zip(targets, targets[1:]):
+            start, tip = left + BOX_W//2 + ARROW_HALF, right - BOX_W//2 - ARROW_HALF
+            draw.line((start, y, tip, y), fill=MUTED, width=ARROW_STROKE)
+            draw.polygon([(tip, y), (tip-ARROW_HEAD, y-ARROW_HALF), (tip-ARROW_HEAD, y+ARROW_HALF)], fill=MUTED)
+        if current_input >= 0:
+            input_arrow(draw, sources[current_input], targets[-1])
+        return changed
+
     def values(self, draw, visual, actions):
         trace = visual['type'] == 'trace'
         name = actions.get('swap_snippet', visual.get('snippet'))
@@ -222,6 +248,10 @@ class Material(CaptionFitter):
         value = self.data[visual['input'] if trace else visual['data']]
         input_is_list = isinstance(value, list)
         inputs = value if input_is_list else [value]
+        if trace and 'fold_step' in actions:
+            if self.fold(draw, inputs, self.folds[name], actions):
+                self.display_note(draw, actions)
+            return
         reveal = trace and actions.get('reveal_output')
         outputs, kept = [], None
         if reveal:
@@ -229,20 +259,21 @@ class Material(CaptionFitter):
             outputs = value if isinstance(value, list) else [value]
             if input_is_list and isinstance(value, list):
                 kept = filter_indices(inputs, outputs)
-        xs = self.boxes(draw, [repr(v) for v in inputs], INPUT_Y if trace else (INPUT_Y+OUTPUT_Y)//2,
-                        BOX_FILL, kept)
+        fills = [SAME if kept is not None and i in kept else BOX_FILL for i in range(len(inputs))]
+        xs = self.boxes(draw, [repr(v) for v in inputs], INPUT_Y if trace else (INPUT_Y+OUTPUT_Y)//2, fills, kept)
         if reveal:
             labels, changed = format_values(outputs, actions.get('display'))
-            targets = self.boxes(draw, labels, OUTPUT_Y, SAME)
+            targets = self.boxes(draw, labels, OUTPUT_Y, [SAME]*len(labels))
             if kept is None:
                 # Equal arity maps pairwise. Other results express a whole-input transform.
                 for i, x in enumerate(targets):
                     src = xs[i] if len(xs) == len(targets) else SIZE[0]//2
-                    y = OUTPUT_Y-ARROW_HEAD
-                    draw.line((src, INPUT_Y+BOX_H+ARROW_HALF, x, y), fill=MUTED, width=ARROW_STROKE)
-                    draw.polygon([(x,y), (x-ARROW_HALF,y-ARROW_HEAD), (x+ARROW_HALF,y-ARROW_HEAD)], fill=MUTED)
+                    input_arrow(draw, src, x)
             if changed:
-                self.label(draw, actions['display_note'], SIZE[0]//2, NOTE_Y, CONTENT_RIGHT-CONTENT_LEFT, NOTE_HEIGHT, size=NOTE_SIZE)
+                self.display_note(draw, actions)
+
+    def display_note(self, draw, actions):
+        self.label(draw, actions['display_note'], SIZE[0]//2, NOTE_Y, CONTENT_RIGHT-CONTENT_LEFT, NOTE_HEIGHT, size=NOTE_SIZE)
 
     def layer(self, state):
         layer = Image.new('RGB', SIZE, PAPER)

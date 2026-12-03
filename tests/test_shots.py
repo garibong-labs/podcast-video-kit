@@ -197,6 +197,50 @@ class EpisodeFixture(unittest.TestCase):
         self.assertEqual((folder/'turns.txt').read_text().splitlines()[1], '2\tB\t0.750000\t0.950000\tAgain')
         self.assertEqual(list(folder.glob('*.png')), [])
 
+    def test_plan_records_only_folds_selected_by_a_step(self):
+        snippets = {'total': 'reduce(lambda a, x: a + x, seed, 0)', 'largest': 'reduce(max, seed)'}
+        trace = shot('trace', snippet='total', input='seed')
+        ordinary = shot('trace', anchor(2), snippet='largest', input='seed')
+        for action, output in [(dict(reveal_output=True), 'ordinary'), (dict(fold_step=1), 'fold')]:
+            trace['steps'] = [step('one', **action)]
+            folder = self.run_cli(plan_only=True, snippets=snippets, shots=[trace, ordinary], output=output)
+            plan = json.loads((folder/'plan.json').read_text())
+            self.assertEqual(plan['snippet_outputs'], {'total': 7, 'largest': 5})
+            if output == 'fold':
+                self.assertEqual(plan['snippet_folds'], {'total': dict(items=[2, 5], accumulators=[0, 2, 7], initial=True)})
+            else:
+                self.assertNotIn('snippet_folds', plan)
+
+    def test_fold_width_preflight_reserves_whole_chain_at_step_zero(self):
+        folder = self.run_cli(1, storyboard=True, data={'seed': [1, 2, 3, 4, 5, 6]},
+                              snippets={'c': 'reduce(max, seed, 0)'}, shots=[
+                                  shot('trace', snippet='c', input='seed', steps=[step('one', fold_step=0)])])
+        rows = json.loads((folder/'problems.json').read_text())
+        self.assertEqual([(p['code'], p['shot'], p['step'], p['phrase']) for p in rows],
+                         [('card_overflow', 1, 1, 'one')])
+
+    def test_renderer_skips_only_invalid_fold_states(self):
+        cfg = [shot('trace', snippet='c', input='seed', steps=[
+            step('Add', fold_step=0), step('one', swap_snippet='other'), step('now', swap_snippet='c', fold_step=3)])]
+        folder = self.run_cli(1, storyboard=True, snippets={'c': 'reduce(max, seed, 0)', 'other': 'sum(seed)'}, shots=cfg)
+        rows = json.loads((folder/'problems.json').read_text())
+        self.assertEqual([(p['code'], p['step'], p['turn'], p['time']) for p in rows],
+                         [('snippet_error', 2, 1, .25), ('invalid_field', 3, 1, .5)])
+
+    def test_unresolved_swap_does_not_supply_a_later_fold_state(self):
+        cfg = [shot('trace', snippet='c', input='seed', steps=[
+            step('missing', swap_snippet='other'), step('now', fold_step=1)])]
+        folder = self.run_cli(1, storyboard=True, snippets={'c': 'sum(seed)', 'other': 'reduce(max, seed)'}, shots=cfg)
+        rows = json.loads((folder/'problems.json').read_text())
+        self.assertEqual([(p['code'], p['step']) for p in rows], [('anchor_not_found', 1), ('snippet_error', 2)])
+
+    def test_unresolved_note_does_not_supply_a_later_fold_state(self):
+        cfg = [shot('trace', snippet='c', input='seed', steps=[
+            step('missing', display_note='Rounded'), step('now', display='.1f', fold_step=1)])]
+        folder = self.run_cli(1, storyboard=True, snippets={'c': 'reduce(max, seed)'}, shots=cfg)
+        rows = json.loads((folder/'problems.json').read_text())
+        self.assertEqual([(p['code'], p['step']) for p in rows], [('anchor_not_found', 1), ('invalid_field', 2)])
+
     def test_card_caption_occlusion_and_overflow_preflight(self):
         src = 'W'*250
         self.cfg['snippets'] = {'big':src}

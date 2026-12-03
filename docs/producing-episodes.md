@@ -58,9 +58,10 @@ The ellipse and both limits were measured on one pair of portraits. A show in an
        "count": "counts = [len(bin) for bin in bins]\ncounts",
        "first": "heads = [bin[0] for bin in bins]\nheads",
        "third": "[n / 3 for n in sizes]",
-       "halve": "[n / 2 for n in sizes]"
+       "halve": "[n / 2 for n in sizes]",
+       "total": "from functools import reduce\nreduce(lambda acc, x: acc + x, seed, 0)"
      },
-     "data": {"bins": [[2, 3], [1, 4, 6]], "sizes": [2, 3]},
+     "data": {"bins": [[2, 3], [1, 4, 6]], "sizes": [2, 3], "seed": [3, 4, 5]},
      "shots": []
    }
    ```
@@ -113,7 +114,7 @@ The ellipse and both limits were measured on one pair of portraits. A show in an
 ## Authoring rules
 
 - Use only the script, narration, word-timestamp cache, show file and portrait paths the user named for the episode. If an input is missing, report the absolute path, file size and modification time of any candidate you found elsewhere. Wait for the user to confirm it before use. Every report must list the absolute paths of the inputs actually used.
-- Never type a displayed result. Copy the script's input data into `data`. Point a values card at that input and let the CLI evaluate trace snippets on it for outputs.
+- Never type a displayed result. Copy the script's input data into `data`. Point a values card at that input and let the CLI evaluate trace snippets on it for outputs. Show accumulator values with `fold_step`. Never type them into a `values` card or table.
 - Every on-screen claim, label, example and input must come from the script. When the script gives a pattern without data, use a code card with the pattern.
 - Declare every display transform with `display` and `display_note`. The CLI adds the note when the formatted output differs from Python's representation.
 - Skip sentences marked `[not in recording: …]` in `turns.txt`. Choose Korean words beside code as anchors. In these illustrative examples, ASR transcribes `get_score` as “겟 스코어” and `slot:` as “슬롯 콜론”.
@@ -222,6 +223,21 @@ Use Python for evaluated snippets. Supply a flat displayable input and finish th
 }
 ```
 
+To walk through a fold, show the initial value at step 0, then advance the index as the speaker consumes each input. With no initial argument, step 0 consumes the first input. The CLI records the chain while evaluating the snippet printed on the card.
+
+```json
+{
+  "from": {"turn": 8},
+  "visual": {"type": "trace", "snippet": "total", "input": "seed"},
+  "steps": [
+    {"at": {"turn": 8, "phrase": "start the total"}, "fold_step": 0},
+    {"at": {"turn": 8, "phrase": "add the first item"}, "fold_step": 1},
+    {"at": {"turn": 8, "phrase": "include the next item"}, "fold_step": 2},
+    {"at": {"turn": 8, "phrase": "finish the sum"}, "fold_step": 3}
+  ]
+}
+```
+
 ### Bullets
 
 Provide the title and all items. The opening state reserves their places. Each `show` count reveals the first items up to that count, including zero.
@@ -260,14 +276,14 @@ Use `shot`, `step` (zero means opening state), `turn`, `phrase`, absolute `time`
 | `invalid_show` | The shared file cannot be read as a JSON object | Check its relative path, permissions and JSON syntax. |
 | `show_conflict` | The show and episode both set a shared key | Keep it in its intended file only. |
 | `invalid_setting` | A mode, type or combination of settings is invalid | Follow the message, especially for timing sources and run selectors. |
-| `invalid_field` | A visual, action or calibration field fails its schema | Check types, counts, required fields, column counts and pairing of display settings. |
+| `invalid_field` | A visual, action or calibration field fails its schema | Check types, counts, required fields, column counts and pairing of display settings. Keep `fold_step` within the chain and use it in a separate shot from `reveal_output`. |
 | `unknown_reference` | The named snippet or data entry is absent | Correct the reference or add the script-backed entry. |
 | `missing_input` | A required local script, WAV or portrait is missing | Verify the filename relative to the manifest that declares it. |
 | `anchor_not_found` | Turn is out of range or phrase does not occur | Copy a spoken phrase and turn number from the turn list. |
 | `anchor_order` | The anchor would precede an earlier one | Check shot order and occurrences of repeated phrases. |
 | `anchor_in_unspoken_sentence` | The recording omits the sentence | Anchor to the spoken introduction or omit that visual. |
 | `anchor_unmatched_audio` | The turn or phrase has no aligned audio | Check the script and cache, then select nearby matched wording. |
-| `snippet_error` | Evaluation, timeout, result type or formatting failed | Inspect the named snippet, its input and final expression, and the format spec. |
+| `snippet_error` | Evaluation, timeout, result type or formatting failed | Inspect the named snippet, its input and final expression, and the format spec. For `fold_step`, execute exactly one `reduce` over the trace input using displayable items and accumulators. |
 | `invalid_window` | Requested turns do not provide a valid recording window | Use existing turns with recorded speech. |
 | `invalid_image` | The optional studio image cannot be decoded | Check its path and local image file. |
 | `invalid_portrait` | Portrait decode, face crop or lip calibration failed | Check the oriented image, transparency and normalized coordinates. |

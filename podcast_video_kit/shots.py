@@ -46,7 +46,8 @@ SCHEMAS = {
     'code_compare': ({'left': string, 'right': string}, {'titles': array(string, 2)},
                      {'mark_diff': flag, 'mark_same': flag}),
     'trace': ({'snippet': string, 'input': string}, {},
-              {'reveal_output': flag, 'swap_snippet': string, 'display': string, 'display_note': string}),
+              {'reveal_output': flag, 'fold_step': count, 'swap_snippet': string,
+               'display': string, 'display_note': string}),
     'values': ({'name': string, 'data': string}, {}, {}),
     'chapter': ({'label': string, 'title': string, 'subtitle': string}, {}, {}),
     'question': ({'number': positive, 'text': string}, {}, {'related': numbers}),
@@ -124,6 +125,7 @@ def validate_shots(cfg, issues):
                 if any(len(row) != len(visual['columns']) for row in visual['rows']):
                     issues.append(problem('invalid_field', 'Each row needs one cell per column', **where))
         cumulative = {}
+        trace_mode = set()
         for j, item in enumerate([shot, *steps]):
             context = dict(where, step=j)
             if j and schema:
@@ -149,6 +151,13 @@ def validate_shots(cfg, issues):
                 elif key in ('left', 'right', 'snippet', 'swap_snippet') and not string(library[name]):
                     issues.append(problem('invalid_field', f'{key} {name!r} needs source text', **context))
             if j:
+                if kind == 'trace':
+                    modes = trace_mode | (item.keys() & {'fold_step', 'reveal_output'})
+                    if len(modes) > 1:
+                        issues.append(problem('invalid_field', 'Use only one of fold_step and reveal_output in a shot',
+                                              **context))
+                    else:
+                        trace_mode = modes
                 cumulative.update(item)
             if 'display' in item and not string(cumulative.get('display_note')):
                 issues.append(problem('invalid_field', 'display requires a display_note', **context))
@@ -262,16 +271,33 @@ def resolve_shots(shots, turns, times, issues, unspoken=()):
     return result
 
 
-def evaluate_shots(cfg, issues):
-    outputs, errors = {}, {}
+def _trace_fold(records, inputs):
+    if len(records) != 1:
+        raise ValueError('fold_step needs exactly one reduce call')
+    record = records[0]
+    if record.get('displayable') is False:
+        raise ValueError('reduce values are not displayable')
+    if record['items'] != inputs:
+        raise ValueError('fold_step needs reduce over the trace input')
+    return record
+
+
+def evaluate_shots(cfg, issues, folds=None):
+    outputs, errors, records = {}, {}, {}
+    unresolved = {(p.get('shot'), p.get('step')) for p in issues if p['code'].startswith('anchor_')}
     for i, shot in enumerate(cfg['shots'], 1):
         visual = shot['visual']
         if visual['type'] != 'trace':
             continue
-        name, spec = visual['snippet'], None
+        actions = {}
         for j, item in enumerate([{}, *shot.get('steps', [])]):
-            name = item.get('swap_snippet', name)
-            spec = item.get('display', spec)
+            state = actions | item
+            # Diagnose this anchor even if it failed, but only resolved steps reach the screen.
+            if (i, j) not in unresolved:
+                actions = state
+            name = state.get('swap_snippet', visual['snippet'])
+            spec = state.get('display')
+            fold_step = state.get('fold_step')
             anchor = item.get('at') or shot['from']
             where = dict(shot=i, step=j)
             if isinstance(anchor, dict):
@@ -279,13 +305,26 @@ def evaluate_shots(cfg, issues):
             try:
                 if name not in outputs and name not in errors:
                     try:
-                        outputs[name] = evaluate(cfg.get('snippets', {})[name], cfg.get('data', {}))
+                        records[name] = []
+                        outputs[name] = evaluate(cfg.get('snippets', {})[name], cfg.get('data', {}), folds=records[name])
                     except ValueError as exc:
                         errors[name] = str(exc)
                 if name in errors:
                     raise ValueError(errors[name])
-                value = outputs[name]
-                format_values(value if isinstance(value, list) else [value], spec)
+                if fold_step is None:
+                    value = outputs[name]
+                    format_values(value if isinstance(value, list) else [value], spec)
+                else:
+                    record = _trace_fold(records[name], cfg['data'][visual['input']])
+                    if folds is not None:
+                        folds[name] = record
+                    if not count(fold_step) or fold_step >= len(record['accumulators']):
+                        issues.append(problem('invalid_field', 'fold_step is outside the accumulator chain', **where))
+                        continue
+                    if spec is not None and not string(state.get('display_note')):
+                        issues.append(problem('invalid_field', 'display requires a display_note', **where))
+                        continue
+                    format_values(record['accumulators'], spec)
             except ValueError as exc:
                 issues.append(problem('snippet_error', f'{name}: {exc}', **where))
     return outputs

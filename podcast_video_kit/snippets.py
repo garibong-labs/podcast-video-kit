@@ -32,11 +32,47 @@ def value_ok(value):
     return scalar(value) or (isinstance(value, list) and all(map(scalar, value)))
 
 
+def _reduce_import(node):
+    return (isinstance(node, ast.ImportFrom) and node.level == 0 and node.module == 'functools'
+            and len(node.names) == 1 and node.names[0].name == 'reduce' and node.names[0].asname is None)
+
+
 def _evaluate(source, data):
+    folds = []
+
+    def reduce(function, iterable, /, *initial):
+        if len(initial) > 1:
+            raise TypeError('reduce expected at most 3 arguments')
+        record = {}
+        # Reserve the call's place before its iterable or reducer can run a nested reduce.
+        folds.append(record)
+        items = list(iterable)
+        remaining = iter(items)
+        if initial:
+            acc = initial[0]
+        elif items:
+            acc = next(remaining)
+        else:
+            raise TypeError('reduce() of empty iterable with no initial value')
+        accumulators = [acc] if scalar(acc) and all(map(scalar, items)) else None
+        for item in remaining:
+            acc = function(acc, item)
+            if accumulators is not None:
+                if scalar(acc):
+                    accumulators.append(acc)
+                else:
+                    accumulators = None
+        if accumulators is None:
+            record['displayable'] = False
+        else:
+            record.update(items=items, accumulators=accumulators, initial=bool(initial))
+        return acc
+
     tree = ast.parse(source)
-    if not tree.body or not isinstance(tree.body[-1], ast.Expr):
-        raise ValueError('end the snippet with an expression')
+    imports = {stmt for stmt in tree.body if _reduce_import(stmt)}
     for node in ast.walk(tree):
+        if node in imports or isinstance(node, ast.alias):
+            continue  # Every alias belongs to an import checked at its parent.
         if not isinstance(node, NODES):
             raise ValueError(f'unsupported Python syntax: {type(node).__name__}')
         if isinstance(node, ast.Attribute) and node.attr != 'append':
@@ -47,16 +83,21 @@ def _evaluate(source, data):
             raise ValueError('use a plain named function')
     # Only JSON data and these pure functions enter the namespace. The AST
     # cannot import, inspect Python objects, or obtain file or network handles.
-    namespace = {**data, '__builtins__': FUNCTIONS}
+    if not tree.body or not isinstance(tree.body[-1], ast.Expr):
+        raise ValueError('end the snippet with an expression')
+    tree.body = [stmt for stmt in tree.body if stmt not in imports]
+    namespace = {**data, '__builtins__': {**FUNCTIONS, 'reduce': reduce}}
+    if imports:
+        namespace['reduce'] = reduce
     expr = ast.Expression(tree.body.pop().value)
     exec(compile(tree, '<snippet>', 'exec'), namespace)
     result = eval(compile(expr, '<snippet>', 'eval'), namespace)
     if not value_ok(result):
         raise ValueError('expected a finite number, string, or flat list of those values')
-    return result
+    return {'value': result, 'folds': folds}
 
 
-def evaluate(source, data):
+def evaluate_with_folds(source, data):
     try:
         worker = subprocess.run([sys.executable, '-I', '-S', str(Path(__file__).resolve())],
                                 input=json.dumps([source, data]), text=True, capture_output=True,
@@ -65,7 +106,15 @@ def evaluate(source, data):
         raise ValueError('snippet exceeded its time limit') from exc
     if worker.returncode:
         raise ValueError(worker.stderr.strip() or 'snippet exceeded worker limits')
-    return json.loads(worker.stdout)
+    payload = json.loads(worker.stdout)
+    return payload['value'], payload['folds']
+
+
+def evaluate(source, data, *, folds=None):
+    value, records = evaluate_with_folds(source, data)
+    if folds is not None:
+        folds.extend(records)
+    return value
 
 
 def filter_indices(inputs, outputs):
