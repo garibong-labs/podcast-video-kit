@@ -49,6 +49,32 @@ class ScriptCaptions(unittest.TestCase):
         self.assertEqual((projection.words[0].start, projection.words[0].end), (.2,.8))
         self.assertEqual(projection.interpolated, [])
 
+    def test_untimed_sentence_edges_share_the_adjacent_timed_word(self):
+        # Nothing follows (or precedes) the timed words, so the open edge has no time of its own.
+        for text, expected in [('begin end XX YY.', ['end', 'XX', 'YY.']), ('XX YY begin end.', ['XX', 'YY', 'begin'])]:
+            turns = [dict(speaker='B', text=text)]
+            words = [(0,.5,'begin'), (.5,1,' end')]
+            projection = sentence_plan(turns, words, _match_alignment(turns, words))
+            self.assertTrue(all(w.end > w.start for w in projection.words), text)
+            self.assertEqual([r['text'] for r in projection.interpolated], expected)
+            shared = [r['text'] for r in projection.interpolated if r.get('shared')]
+            self.assertEqual(shared, [expected[0] if text.startswith('begin') else expected[-1]])
+            self.assertEqual((projection.words[0].start, projection.words[-1].end), (0, 1))
+
+    def test_zero_duration_cues_join_a_same_speaker_neighbour(self):
+        def word(text, start, end, speaker='B', sep=' ', last=False):
+            return DisplayWord(text, sep, speaker, start, end, last)
+        full = [word(f'word{i:02}', i*.4, i*.4+.4, sep='' if i == 0 else ' ') for i in range(8)]
+        for tail in (['short.'], ['tail', 'words', 'remain', 'here.']):
+            cues = group_captions(full + [word(t, 3.2, 3.2, last=t.endswith('.')) for t in tail], 38)
+            self.assertTrue(all(c['end'] > c['start'] for c in cues), tail)
+            self.assertTrue(cues[-1]['text'].endswith(' '.join(tail)))
+        lead = [word('lead', 0, 0, sep=''), word('next', 0, .5), word('words.', .5, 1, last=True)]
+        self.assertEqual([(c['text'], c['start'], c['end']) for c in group_captions(lead, 4)],
+                         [('lead next', 0, .5), ('words.', .5, 1)])
+        alone = [word('A says.', 0, 1, 'A', sep='', last=True), word('zero', 1, 1, last=True), word('C', 2, 3, 'A')]
+        self.assertEqual([c['end'] > c['start'] for c in group_captions(alone, 54)], [True, False, True])
+
     def test_edge_estimates_own_interior_asr_and_preserve_exterior_adlibs(self):
         turns = [dict(speaker='B', text='XX begin end YY.')]
         words = [(0,.2,'oh'), (1,1.3,'hh'), (1.3,2,'begin'), (2,2.2,'uh'),

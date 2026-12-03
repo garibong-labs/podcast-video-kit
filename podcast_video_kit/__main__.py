@@ -264,6 +264,12 @@ def build(args, cfg):
               f'with {boundaries} neighboring boundary adjustment(s); '
               'review estimated_word_timings in plan.json and check playback.', file=sys.stderr)
     json_write(out / 'plan.json', plan)
+    zero = [problem('caption_zero_duration',
+                    f'Caption {c["text"]!r} at {c["start"]:g}s has no duration; '
+                    'check the word timings of its sentence in plan.json', time=c['start'])
+            for c in cues if c['end'] <= c['start']]
+    if zero:
+        raise Problems([*issues, *zero])
     (out / 'captions.srt').write_text(srt(cues), encoding='utf-8')
     print(f'Plan: {len(aligned)} turns, alignment coverage {coverage:.0%}, '
           f'{len(weak)} low-coverage turns, {len(notes)} unlabeled paragraphs. Review plan.json.', flush=True)

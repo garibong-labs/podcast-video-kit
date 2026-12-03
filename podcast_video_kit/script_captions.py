@@ -57,12 +57,22 @@ def _interpolate(words, sentence, left, right):
             j += 1
         start = words[i-1].end if i else left
         end = words[j].start if j < len(words) else right
-        for k in range(i, j):
+        lo, hi = i, j
+        if end <= start:
+            # No time is left between the neighbours (typically trailing words
+            # with no later timed neighbour). Share the adjacent timed word's
+            # span so that every displayed word, and so every cue, lasts.
+            if i:
+                lo, start = i-1, words[i-1].start
+            elif j < len(words):
+                hi, end = j+1, words[j].end
+        for k in range(lo, hi):
             word = words[k]
-            word.start = start + (end-start)*(k-i)/(j-i)
-            word.end = end if k+1 == j else start + (end-start)*(k-i+1)/(j-i)
+            word.start = start + (end-start)*(k-lo)/(hi-lo)
+            word.end = end if k+1 == hi else start + (end-start)*(k-lo+1)/(hi-lo)
             records.append(dict(turn=sentence['turn'], sentence=sentence['index'], word=k+1,
-                                text=word.text, start=word.start, end=word.end))
+                                text=word.text, start=word.start, end=word.end,
+                                **({} if i <= k < j else {'shared': True})))
         i = j
     return records
 
@@ -282,7 +292,31 @@ def group_captions(words, limit):
             cue['forced_break'] = 'code run exceeds cue length limit'
         cues.append(cue)
         i = stop
-    return cues
+    return _absorb_zero_duration(cues)
+
+
+def _absorb_zero_duration(cues):
+    """A cue without duration cannot be shown or written to SRT; join it to a same-speaker neighbour."""
+    def joined(left, right):
+        cue = dict(left, text=left['text'] + right['_separator'] + right['text'],
+                   start=min(left['start'], right['start']), end=max(left['end'], right['end']))
+        if 'forced_break' in right:
+            cue['forced_break'] = right['forced_break']
+        return cue
+
+    result = []
+    for cue in cues:
+        if cue['end'] <= cue['start'] and result and result[-1]['speaker'] == cue['speaker']:
+            result[-1] = joined(result[-1], cue)
+        else:
+            result.append(cue)
+    merged = []
+    for cue in reversed(result):
+        if cue['end'] <= cue['start'] and merged and merged[-1]['speaker'] == cue['speaker']:
+            merged[-1] = joined(cue, merged[-1])
+        else:
+            merged.append(cue)
+    return merged[::-1]
 
 
 def merge_short_cues(cues, fits):

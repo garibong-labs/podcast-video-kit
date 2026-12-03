@@ -179,6 +179,15 @@ class EpisodeFixture(unittest.TestCase):
         self.assertEqual({p['code'] for p in rows}, {'unknown_key','anchor_not_found','snippet_error'})
         self.assertTrue((folder/'turns.txt').is_file())
 
+    def test_remaining_zero_duration_caption_is_a_problem_not_an_srt_failure(self):
+        def zero(cues, font, regions):
+            return [*cues, dict(start=.95, end=.95, speaker='', text='zero')]
+        with patch('podcast_video_kit.shot_render.finalize_captions', zero):
+            folder = self.run_cli(1, plan_only=True)
+        rows = json.loads((folder/'problems.json').read_text())
+        self.assertEqual([(p['code'], p['time']) for p in rows], [('caption_zero_duration', .95)])
+        self.assertFalse((folder/'captions.srt').exists())
+
     def test_plan_only_outputs_absolute_seconds_and_no_images(self):
         folder = self.run_cli(plan_only=True)
         plan = json.loads((folder/'plan.json').read_text())

@@ -257,6 +257,7 @@ Use `shot`, `step` (zero means opening state), `turn`, `phrase`, absolute `time`
 | `occlusion` | Material pixels intersect a host circle or ring | Rework the affected state to reduce its extent, then inspect the storyboard. |
 | `caption_overflow` | Caption cannot fit two lines at minimum size | Verify source text and font metrics against the recording, then rerun preflight. |
 | `caption_no_frame` | A cue has no sampled frame in the render window | Verify word timings against audio and check the excerpt boundaries. |
+| `caption_zero_duration` | A cue still has no duration after its words were given shared time and joined to a same-speaker neighbour | Inspect `interpolated_words` for that sentence in `plan.json` and the word cache around it; correct the timings, then plan again. |
 | `preflight_error` | Other input, alignment, filesystem or media command failure | Read the underlying message and correct the named input or dependency. |
 
 In `plan.json`, `captions[].forced_break` explains a word-boundary cut inside an oversized bracketed expression or code run. `short_cue_reason` explains why an unusually short cue stayed separate. Review these with the absolute SRT times. See the episode settings for alignment coverage, repair details and display options. [Episode settings](episodes.md)
