@@ -106,6 +106,21 @@ def occlusion(layer):
     return Image.composite(ink, Image.new('RGB', SIZE), _host_mask()).getbbox()
 
 
+def box_centers(count):
+    width = count*(BOX_W+GAP)-GAP
+    if width > CONTENT_RIGHT-CONTENT_LEFT:
+        raise ValueError('Value row is wider than the card')
+    first = (SIZE[0]-width)//2 + BOX_W//2
+    return [first + i*(BOX_W+GAP) for i in range(count)]
+
+
+def down_arrow(draw, src, target):
+    y = OUTPUT_Y-ARROW_HEAD
+    draw.line((src, INPUT_Y+BOX_H+ARROW_HALF, target, y), fill=MUTED, width=ARROW_STROKE)
+    draw.polygon([(target, y), (target-ARROW_HALF, y-ARROW_HEAD),
+                  (target+ARROW_HALF, y-ARROW_HEAD)], fill=MUTED)
+
+
 class CaptionFitter(TextFitter):
     def __init__(self, font):
         self._font_path = font
@@ -195,21 +210,20 @@ class Material(CaptionFitter):
                     baseline = y + row_h - UNDERLINE_WIDTH
                     draw.line((left, baseline, left+font.getlength(token), baseline), fill=INK, width=UNDERLINE_WIDTH)
 
-    def boxes(self, draw, labels, y, fill, kept=None):
-        width = len(labels)*(BOX_W+GAP)-GAP
-        if width > CONTENT_RIGHT-CONTENT_LEFT:
-            raise ValueError('Value row is wider than the card')
-        centers = []
-        for i, label in enumerate(labels):
-            x = (SIZE[0]-width)//2 + i*(BOX_W+GAP)
+    def boxes(self, draw, labels, y, fill, kept=None, *, centers=None, marked=()):
+        if centers is None:
+            centers = box_centers(len(labels))
+        for i, (center, label) in enumerate(zip(centers, labels)):
+            x = center - BOX_W//2
             box = (x, y, x+BOX_W-1, y+BOX_H-1)
-            draw.rounded_rectangle(box, BOX_RADIUS, fill=SAME if kept is not None and i in kept else fill,
-                                   outline=MUTED, width=BOX_BORDER)
+            color = HIGHLIGHT if i+1 in marked else fill
+            if kept is not None and i in kept:
+                color = SAME
+            draw.rounded_rectangle(box, BOX_RADIUS, fill=color, outline=MUTED, width=BOX_BORDER)
             self.label(draw, label, x+BOX_W//2, y+BOX_H//2, BOX_W-2*BOX_PAD_X, BOX_H-2*BOX_PAD_Y, mono=True)
             if kept is not None and i not in kept:
                 draw.line((x+STRIKE_PAD, y+BOX_H-STRIKE_PAD, x+BOX_W-STRIKE_PAD, y+STRIKE_PAD),
                           fill=DROP_INK, width=STRIKE_WIDTH)
-            centers.append(x+BOX_W//2)
         if not labels:
             self.label(draw, '[]', SIZE[0]//2, y+BOX_H//2, BOX_W, BOX_H, mono=True)
         return centers
@@ -238,14 +252,38 @@ class Material(CaptionFitter):
                 # Equal arity maps pairwise. Other results express a whole-input transform.
                 for i, x in enumerate(targets):
                     src = xs[i] if len(xs) == len(targets) else SIZE[0]//2
-                    y = OUTPUT_Y-ARROW_HEAD
-                    draw.line((src, INPUT_Y+BOX_H+ARROW_HALF, x, y), fill=MUTED, width=ARROW_STROKE)
-                    draw.polygon([(x,y), (x-ARROW_HALF,y-ARROW_HEAD), (x+ARROW_HALF,y-ARROW_HEAD)], fill=MUTED)
+                    down_arrow(draw, src, x)
             if changed:
                 self.label(draw, actions['display_note'], SIZE[0]//2, NOTE_Y, CONTENT_RIGHT-CONTENT_LEFT, NOTE_HEIGHT, size=NOTE_SIZE)
 
+    def chain(self, draw, visual, actions):
+        if 'snippet' in visual:
+            self.label(draw, self.snippets[visual['snippet']], SIZE[0]//2, TRACE_HEADER,
+                       CONTENT_RIGHT-CONTENT_LEFT, HEADER_HEIGHT, mono=True)
+        marks = actions.get('mark', [])
+        inputs = []
+        if 'input' in visual:
+            labels = [repr(v) for v in self.data[visual['input']]]
+            inputs = self.boxes(draw, labels, INPUT_Y, BOX_FILL, marked=marks)
+        values = self.data[visual['data']]
+        show = actions.get('show', 0)
+        centers = box_centers(len(values))[:show]
+        if centers:
+            self.boxes(draw, [repr(v) for v in values[:show]], OUTPUT_Y, BOX_FILL,
+                       centers=centers, marked=[show])
+            y = OUTPUT_Y + BOX_H//2
+            for a, b in zip(centers, centers[1:]):
+                left = a + BOX_W//2 + ARROW_HALF
+                tip = b - BOX_W//2 - ARROW_HALF
+                draw.line((left, y, tip, y), fill=MUTED, width=ARROW_STROKE)
+                draw.polygon([(tip, y), (tip-ARROW_HEAD, y-ARROW_HALF),
+                              (tip-ARROW_HEAD, y+ARROW_HALF)], fill=MUTED)
+            for pos in marks:
+                down_arrow(draw, inputs[pos-1], centers[-1])
+
     def layer(self, state):
         layer = Image.new('RGB', SIZE, PAPER)
+        paper = layer.copy()
         draw = ImageDraw.Draw(layer)
         visual, actions = state['visual'], state['actions']
         bounds = None
@@ -253,9 +291,14 @@ class Material(CaptionFitter):
             self.code(draw, visual, actions)
         elif visual['type'] in TEXT_CARDS:
             bounds = TextCard(self, CARD[3]-CARD[1]).draw(layer, CARD, visual, actions)
+        elif visual['type'] == 'chain':
+            self.chain(draw, visual, actions)
+            ink = ImageChops.difference(layer, paper).getbbox()
+            # Reserve the complete chain row even when every box is hidden.
+            top = min(ink[1], OUTPUT_Y) if ink else OUTPUT_Y
+            bounds = (0, top, SIZE[0], OUTPUT_Y+BOX_H)
         else:
             self.values(draw, visual, actions)
-        paper = Image.new('RGB', SIZE, PAPER)
         if bounds is None:
             bounds = ImageChops.difference(layer, paper).getbbox()
         if bounds:

@@ -199,12 +199,15 @@ def load_config(path: Path, *, diagnostics=None):
                     raise ValueError(f'mouth_frame_fit.{voice} requires mouth_frames.{voice}')
         except ValueError as exc:
             issues.append(problem('invalid_field', exc, field='mouth_frame_fit'))
+    args = Namespace(**paths, **seconds, section=section, language=language, repair_zero_duration=timing_mode == 'repair',
+                     caption_text=caption_text, plan_only=plan_only, storyboard=storyboard, preview_turns=preview_turns)
     if issues and diagnostics is not None and 'shots' in cfg and not fatal_settings:
         # Continue checking independent anchors and visuals using valid fields only.
         from .shots import inspectable_config
+        # Placeholder visuals can still have checkable values in the authored shot.
+        args.authored_config = cfg
         cfg = inspectable_config(cfg, issues)
         diagnostics.extend(issues)
     elif issues:
         raise Problems(issues, paths['output'] if 'shots' in data or 'show' in data else None)
-    return (Namespace(**paths, **seconds, section=section, language=language, repair_zero_duration=timing_mode == 'repair',
-                      caption_text=caption_text, plan_only=plan_only, storyboard=storyboard, preview_turns=preview_turns), cfg)
+    return args, cfg
