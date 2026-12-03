@@ -4,7 +4,7 @@ Run `podcast-video-kit --config private/episode.json`. The config requires `scri
 
 ## Settings and migration
 
-Optional top-level keys: `section` (exact heading; defaults to `7. 팟캐스트 대본`), `language` (Whisper language code; defaults to autodetect), `font` (local font; otherwise `PVK_FONT` or macOS Apple SD Gothic Neo), `preview` (seconds, greater than 0 and at most 120), `preview_start` (seconds, requires `preview`), `plan_only` (boolean, incompatible with `preview` when true), `timing_mode` (`repair`, the default, or `strict`), and the presentation keys below. Omitting `preview` and `plan_only` renders the full recording.
+Optional top-level keys: `section` (exact heading; defaults to `7. 팟캐스트 대본`), `language` (Whisper language code; defaults to autodetect), `font` (local font; otherwise `PVK_FONT` or macOS Apple SD Gothic Neo), `preview` (seconds, greater than 0 and at most 900), `preview_start` (seconds, requires `preview`), `plan_only` (boolean, incompatible with `preview` when true), `timing_mode` (`repair`, the default, or `strict`), and the presentation keys below. Omitting `preview` and `plan_only` renders the full recording.
 
 Relative paths, including `output`, start at the config file's directory. Absolute paths and `~/` also work; shell variables inside JSON are not expanded. Keep custom config names such as `preview.json` in an ignored `private/` directory or outside the checkout. Git ignores `episode.json` by basename, but ignore rules do not protect files already tracked. Keep inputs and outputs under private or ignored directories as well.
 
@@ -81,4 +81,61 @@ Add these optional keys to the same `episode.json`:
 }
 ```
 
-Turn numbers are 1-based. Each range must cover at least two seconds after alignment and must not overlap another range. The CLI takes wording and numbers as literal text. It does not infer teaching diagrams, run embedded code, or fact-check the lesson. Preview the densest cards and subtitles at the intended delivery size. Keep generated `words.json`, `plan.json`, media and subtitles under an ignored `runs/` or private directory, and never attach them to public issues or commits.
+Turn numbers are 1-based. Each range must cover at least two seconds after alignment and must not overlap another range. Legacy scenes display their wording and numbers literally. In shots mode, the CLI executes Python snippets used by traces to compute the displayed output. Preview the densest cards and subtitles at the intended delivery size. Keep generated `words.json`, `plan.json`, media and subtitles under an ignored `runs/` or private directory, and never attach them to public issues or commits.
+
+## Shared show settings
+
+Set `"show": "../show.json"` in the episode to reuse the two portraits and their calibration. A show accepts `portrait_a`, `portrait_b`, `mouth_motion`, `hosts`, `studio_wide`, `font`, `code_font`, `section`, and `language`. Each path resolves relative to the file that declares it. Declare each shared key in only one file. Episode settings such as `script`, `narration`, timing source, and `output` belong in the episode.
+
+In shots mode set `hosts.face.A` and `hosts.face.B` to measured triples `[x, y, radius]` for their respective portraits. Use the original EXIF-oriented image, including its transparent margins. Divide the center x and radius by image width and the center y by image height. The circle must fit inside the image. The file called `portrait_a` always depicts the speaker of voice A, regardless of its historical asset name. Set `hosts.order` to the left-to-right voice IDs (default `["A", "B"]`). The optional `hosts.accent` object accepts a `"#rrggbb"` ring color per voice. Inspect the mouth and face overlays in `hosts-check.png` when calibrating a new show.
+
+## Material shots
+
+Put `shots` in the episode to select this compositor. Use a separate config for legacy `scenes`. This synthetic fragment assumes its script includes the phrases and input values shown here.
+
+```json
+{
+  "snippets": { "double": "[n * 2 for n in tiles]" },
+  "data": { "tiles": [2, 4, 6] },
+  "shots": [
+    {
+      "from": { "turn": 1 },
+      "visual": { "type": "values", "name": "tiles", "data": "tiles" }
+    },
+    {
+      "from": { "turn": 2, "phrase": "double each tile" },
+      "visual": { "type": "trace", "snippet": "double", "input": "tiles" },
+      "steps": [
+        { "at": { "turn": 2, "phrase": "the result" }, "reveal_output": true }
+      ]
+    }
+  ]
+}
+```
+
+Each shot begins at `from` and runs to the next shot. The last one ends at the end of the turn containing its last anchor. Uncovered time uses the hosts view. A turn-only anchor uses the aligned turn start. A phrase is literal script text. The CLI looks for its first occurrence at or after the previous anchor position in that turn, and takes the first matched normalized character in that occurrence. Equal times are allowed. All steps at a shared time apply together. Earlier actions persist until the shot ends or another step changes that key.
+
+| Visual type | Fields | Cumulative step actions |
+| --- | --- | --- |
+| `hosts` | none | none |
+| `code` | `snippet`, optional `caption` | `highlight` (1-based line numbers), `token` (underline a substring on those lines), `reveal_caption` |
+| `code_compare` | `left`, `right`, optional `titles` (two strings) | `mark_diff`, `mark_same` |
+| `values` | `name` (label), `data` (data key) | none |
+| `trace` | `snippet`, `input` (data key) | `reveal_output`, `swap_snippet`, `display`, `display_note` |
+
+Use booleans for reveal and comparison actions. Comparison pairs lines by position. In each panel it replaces the first simple assignment's target wherever that identifier appears as a whole word, then compares the resulting lines literally. Code panels display source text in any language. A trace evaluates its snippet once per run, including snippets selected by a swap. Values cards display the referenced JSON data directly.
+
+Trace evaluation uses a separate local `python -I -S` worker with a two-second timeout. The worker accepts arithmetic, indexing, conditional expressions, comprehensions, loops, assignments, functions, lambdas, list appends, and common data operations such as `map`, `filter`, `sorted`, and `sum`. This Python subset exposes JSON data and pure functions. Imports, file access, network APIs, and Python object introspection are unavailable. Finish statements with an expression. Its result must be a finite number, string, or flat list of those values. Keep examples small enough to read on the card.
+
+Author the snippets and input data from the lesson. Select phrases that actually introduce each visual. The operator checks that all labels, examples, code and input values belong to the script. The CLI checks references, resolves the anchors, and computes output values. A list result that is an ordered subsequence of the input list displays as a filter, with retained boxes marked and dropped boxes crossed out. Duplicate values consume their first remaining matching input. An identical result keeps all boxes. Other results use arrows. Raw labels use Python `repr`. Set a numeric format such as `".1f"` (also accepts `"{:.1f}"`) and a `display_note` to disclose rounding. The card draws the note whenever a revealed label differs from its raw representation.
+
+With `studio_wide`, the hosts view cover-fits the image and material uses its darkened, blurred version. With the gradient fallback, the hosts view places both calibrated portraits side by side. Material views place the active host's ring and the dimmed second portrait below the paper card. Host/material cuts crossfade over the last quarter-second of the outgoing state, shortened for a briefer state. Material-to-material changes cut on the anchor. Set `code_font` to a local monospace font covering your code's language when needed. Shots group captions at 38 characters and measure each cue for two lines down to 19 px. Both card fit and actual ink under the host rings are checked in the chosen window.
+
+The text-card schemas `chapter`, `question`, `definition`, `bullets`, and `table` are accepted in plans. Rendering a window where one appears currently reports `not_implemented`.
+
+## Planning, storyboards and turn previews
+
+1. Start with `plan_only: true` and a fresh output directory. Every aligned run writes `turns.txt` with a tab-separated 1-based turn number, speaker, absolute start and end seconds, and text. Read it to choose phrases. In shots mode, `plan.json` includes the resolved anchors in seconds and the raw `snippet_outputs`. The plan also records alignment warnings and estimated timings. Image-dependent checks run in storyboard or video mode.
+2. For a storyboard remove `plan_only`, set `storyboard: true` and optionally add `"preview_turns": [2, 4]` to select inclusive turn numbers. Pick a fresh output. Run the same episode command. Inspect `storyboard.png`, the full-size `state-*.png` frames, and `hosts-check.png`. Tiles identify the source shot, applied step, turn and anchor time. Step zero is the opening visual. Shot zero denotes uncovered hosts time. A state already active at the window start is sampled there. The compositor samples the actual caption and active speaker, with the mouth at rest. A storyboard uses the timing source and produces no audio or video encode.
+3. For a turn preview, remove `storyboard`, keep `preview_turns`, and choose another fresh output. The excerpt begins at the first aligned turn's start and ends at the last aligned turn's end. Its first video frame samples the exact start. Inspect `preview.mp4` and `verification.json`. Seconds-based previews still use `preview` and optional `preview_start` on the recording's frame grid. These keys conflict with `preview_turns` and `storyboard`. Remove preview and storyboard keys for a full render.
+4. On failure, read the location printed on stderr. `problems.json` is a JSON array. Each entry has a stable `code` and one-line `message`, with `shot`, `step`, `turn`, `phrase`, absolute `time` and pixel `bbox` when applicable. Inspect all entries, correct the config or its private inputs, select a fresh output directory, and retry. When a run cannot claim its output or a legacy config fails before a run starts, diagnostics go in a fresh `episode-problems-*` directory beside the manifest.

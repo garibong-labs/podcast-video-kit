@@ -11,13 +11,14 @@ import os
 from pathlib import Path
 import subprocess
 import sys
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, mkdtemp
 import wave
 from xml.etree.ElementTree import ParseError
 from zipfile import BadZipFile
 
 from .config import load_config
-from .episode import (check_script_length, concept_scenes, plan_word_alignment,
+from .problems import Problems, problem
+from .episode import (_match_alignment, character_start_times, check_script_length, concept_scenes, plan_word_alignment,
                       prepare_word_timings, script, srt)
 
 FPS = 24
@@ -99,8 +100,14 @@ def verify(video, aac, nframes, audio_seconds):
                 width=SIZE[0], height=SIZE[1], fps=FPS)
 
 
-def _render_window(args, duration):
+def _render_window(args, duration, turns=None):
     # Index previews on the same frame grid, so caption and scene boundaries do not drift.
+    if getattr(args, 'preview_turns', None):
+        first, last = args.preview_turns
+        if last > len(turns):
+            raise ValueError(f'preview_turns ends after the last turn ({len(turns)})')
+        start, end = Fraction(str(turns[first-1]['start'])), Fraction(str(turns[last-1]['end']))
+        return 0, math.ceil((end-start)*FPS), start, end
     total = math.ceil(duration * FPS)
     first, last = 0, total
     if args.preview:
@@ -113,7 +120,7 @@ def _render_window(args, duration):
     return first, last, offset, min(duration, Fraction(last, FPS))
 
 
-def _validate_cue_frames(cues, first, last, offset, end):
+def _validate_cue_frames(cues, first, last, offset, end, origin=0, issues=None):
     frames = range(first, last)
     window_start, window_end = float(offset), float(end)
     # Renderer.frame samples index / fps with start inclusive and end exclusive.
@@ -122,31 +129,37 @@ def _validate_cue_frames(cues, first, last, offset, end):
         stop = min(window_end, cue['end'])
         if start >= stop:
             continue
-        j = bisect_left(frames, start, key=lambda index: index / FPS)
-        if j == len(frames) or frames[j] / FPS >= stop:
-            raise ValueError(f'Caption cue {i} [{cue["start"]}, {cue["end"]}) seconds '
-                             f'has no visible frame at {FPS} fps in this render; '
-                             'adjust the word timings or preview bounds')
+        j = bisect_left(frames, start, key=lambda index: origin + index / FPS)
+        if j == len(frames) or origin + frames[j] / FPS >= stop:
+            message = (f'Caption cue {i} [{cue["start"]}, {cue["end"]}) seconds '
+                       f'has no visible frame at {FPS} fps in this render; '
+                       'adjust the word timings or preview bounds')
+            if issues is None:
+                raise ValueError(message)
+            issues.append(problem('caption_no_frame', message, time=start))
 
 
-def make_video(args, directory, config, turns, cues, scenes, duration, font, unmatched_words):
-    first, last, offset, end = _render_window(args, duration)
-    _validate_cue_frames(cues, first, last, offset, end)
+def make_video(args, directory, config, turns, cues, scenes, duration, font, unmatched_words, shot_renderer=None):
+    first, last, offset, end = _render_window(args, duration, turns)
+    preview = bool(args.preview or args.preview_turns)
+    origin = float(offset) if args.preview_turns else 0
+    if shot_renderer is None:
+        _validate_cue_frames(cues, first, last, offset, end, origin)
     import numpy as np
     from .render import Renderer
 
     start = float(offset)
     length = float(end-offset)
-    renderer = Renderer(args.portrait_a, args.portrait_b, font,
-                        config.get('title', 'Podcast'), turns, cues, scenes, fps=FPS,
-                        unmatched_words=unmatched_words,
-                        mouth_motion=config.get('mouth_motion'),
-                        frame_window=range(first, last) if args.preview else None)
+    if shot_renderer is None:
+        renderer = Renderer(args.portrait_a, args.portrait_b, font,
+                            config.get('title', 'Podcast'), turns, cues, scenes, fps=FPS,
+                            unmatched_words=unmatched_words, mouth_motion=config.get('mouth_motion'),
+                            frame_window=range(first, last) if preview else None, time_origin=origin)
     audio = directory / 'audio.m4a'
     pcm = directory / 'analysis.wav'
     # Full mode never cuts, stretches, adds silence or resamples the delivery audio deliberately.
     # FFmpeg expects decimal seconds, not exponent notation for short excerpts.
-    excerpt = ['-ss', f'{start:.9f}', '-t', f'{length:.9f}'] if args.preview else []
+    excerpt = ['-ss', f'{start:.9f}', '-t', f'{length:.9f}'] if preview else []
     for dest, settings in ((audio, ['-c:a', 'aac', '-b:a', '192k']),
                            (pcm, ['-c:a', 'pcm_s16le', '-ar', '24000', '-ac', '1'])):
         command(['ffmpeg', '-nostdin', '-n', '-v', 'error', '-xerror', '-f', 'wav', '-i',
@@ -161,7 +174,7 @@ def make_video(args, directory, config, turns, cues, scenes, duration, font, unm
             for i in range(first, last):
                 values = np.frombuffer(level.readframes(1000), dtype='<i2').astype(np.float32)/32768
                 rms = float(np.sqrt(np.mean(values*values))) if len(values) else 0.0
-                frame = renderer.frame(i, rms)
+                frame = shot_renderer.at(origin+i/FPS, rms) if shot_renderer else renderer.frame(i, rms)
                 proc.stdin.write(frame.tobytes())
                 if (i-first) % (60*FPS) == 0:
                     print(f'Rendering {i-first}/{last-first} frames', flush=True)
@@ -173,33 +186,38 @@ def make_video(args, directory, config, turns, cues, scenes, duration, font, unm
                 proc.kill()
             raise
     result = verify(partial, audio, last-first, length)
-    output = directory / ('preview.mp4' if args.preview else 'episode.mp4')
+    output = directory / ('preview.mp4' if preview else 'episode.mp4')
     partial.rename(output)
-    return dict(result, mode='preview' if args.preview else 'full', preview_offset=start)
+    return dict(result, mode='preview' if preview else 'full', preview_offset=start)
 
 
 def build(args, cfg):
+    shot_mode = 'shots' in cfg
+    issues = list(getattr(args, 'diagnostics', []))
     for file in (args.script, args.narration, args.portrait_a, args.portrait_b):
         if not file.is_file():
-            raise ValueError(f'Input file not found: {file}')
+            issues.append(problem('missing_input', f'Input file not found: {file}'))
+    if any(p['code'] == 'missing_input' for p in issues):
+        raise Problems(issues)
     turns, notes = script(args.script, args.section)
     check_script_length(turns)
     duration = duration_wav(args.narration)
     if args.preview:
         _render_window(args, duration)
     points = {}
-    if 'mouth_motion' in cfg:
+    if 'mouth_motion' in cfg and not shot_mode:
         from .mouth import parse_mouth_motion
         points = parse_mouth_motion(cfg['mouth_motion'])
-    if not args.plan_only:
+    font = args.font or Path(os.environ.get('PVK_FONT', str(MAC_FONT)))
+    if not args.plan_only and not shot_mode:
         from .render import _read_portrait, load_font
 
-        font = args.font or Path(os.environ.get('PVK_FONT', str(MAC_FONT)))
         load_font(font)
         for speaker, portrait in (('A', args.portrait_a), ('B', args.portrait_b)):
             _read_portrait(portrait, points.get(speaker), speaker)
     out = args.output
     out.mkdir(mode=0o700, parents=True, exist_ok=False)
+    args.created_output = True
     raw = transcribe(args)
     transcript = json.loads(raw.decode('utf-8'))
     if args.whisper_model:
@@ -208,12 +226,23 @@ def build(args, cfg):
     prepared = prepare_word_timings(transcript, float(duration), repair=args.repair_zero_duration, frame_rate=FPS)
     if args.words_json:
         (out / 'words.json').write_bytes(raw)
+    match_data = _match_alignment(turns, prepared[0])
+    from .shot_layout import CUE_LIMIT
     words, estimates, (aligned, weak, coverage, token_matches, cues) = plan_word_alignment(
-        turns, transcript, float(duration), prepared, frame_rate=FPS)
+        turns, transcript, float(duration), prepared, frame_rate=FPS, cue_limit=CUE_LIMIT if shot_mode else 54,
+        match_data=match_data)
+    (out / 'turns.txt').write_text(''.join(
+        f"{i}\t{t['speaker']}\t{t['start']:.6f}\t{t['end']:.6f}\t{' '.join(t['text'].splitlines())}\n"
+        for i, t in enumerate(aligned, 1)), encoding='utf-8')
     scenes = concept_scenes(cfg, aligned)
     plan = dict(duration=float(duration), script_character_coverage=coverage,
                 low_coverage_turns=weak, turns=aligned, unlabeled_paragraphs=notes,
                 captions=cues, scenes=scenes)
+    if shot_mode:
+        from .shots import evaluate_shots, locate_problems, resolve_shots, states
+        plan['shots'] = resolve_shots(cfg['shots'], aligned, character_start_times(words, match_data), issues)
+        plan['snippet_outputs'] = evaluate_shots(cfg, issues)
+        locate_problems(issues, plan['shots'])
     if estimates:
         plan['estimated_word_timings'] = estimates
         boundaries = sum(row.get('kind') == 'neighbor_boundary' for row in estimates)
@@ -227,9 +256,55 @@ def build(args, cfg):
     if not args.plan_only:
         unmatched_words = [dict(start=start, end=end)
                            for (start, end, _), count in zip(words, token_matches) if count == 0]
-        result = make_video(args, out, cfg, aligned, cues, scenes, duration, font, unmatched_words)
+        extra = ()
+        if shot_mode:
+            from .shot_render import ShotRenderer
+            try:
+                first, last, offset, end = _render_window(args, duration, aligned)
+            except ValueError as exc:
+                raise Problems([*issues, problem('invalid_window', exc)]) from exc
+            if not args.storyboard:
+                _validate_cue_frames(cues, first, last, offset, end, float(offset) if args.preview_turns else 0, issues)
+            renderer = ShotRenderer(args, cfg, font, aligned, cues, unmatched_words,
+                states(plan['shots'], float(duration)), plan['snippet_outputs'], (float(offset), float(end)), issues)
+            extra = (renderer,)
+            if issues:
+                raise Problems(issues)
+            if args.storyboard:
+                renderer.storyboard(out)
+                return
+        result = make_video(args, out, cfg, aligned, cues, scenes, duration, font, unmatched_words, *extra)
         json_write(out / 'verification.json', result)
         print(f"Verified {result['mode']}: {result['frames']} frames; see verification.json", flush=True)
+    if issues:
+        raise Problems(issues)
+
+
+def write_problems(config, args, exc):
+    entries = (exc.entries if isinstance(exc, Problems)
+               else [*getattr(args, 'diagnostics', []), problem('preflight_error', exc)])
+    out = getattr(exc, 'output', None)
+    try:
+        if args is not None and getattr(args, 'created_output', False):
+            out = args.output
+        elif out is not None or args is not None and args.shot_mode:
+            out = out or args.output
+            out.mkdir(mode=0o700, parents=True, exist_ok=False)
+        else:
+            out = None
+    except OSError:
+        out = None
+    if out is None:
+        # Legacy early failures leave their requested destination untouched.
+        # Never write diagnostics into an existing (possibly unrelated) run.
+        try:
+            out = Path(mkdtemp(prefix='episode-problems-', dir=Path(config).absolute().parent))
+        except OSError:
+            out = Path(mkdtemp(prefix='episode-problems-'))
+    json_write(out/'problems.json', entries)
+    print(f"{len(entries)} problem(s); see {out/'problems.json'}", file=sys.stderr)
+    for row in entries[:8]:
+        print(f"  {row['code']}: {row['message']}", file=sys.stderr)
 
 
 def main(argv=None):
@@ -240,12 +315,19 @@ def main(argv=None):
         arg.error('Move episode flags into episode.json and run podcast-video-kit --config episode.json; see README.md')
     if not options.config or len(options.config) != 1:
         arg.error('Provide exactly one --config EPISODE.JSON')
+    args = None
     try:
-        args, cfg = load_config(options.config[0])
+        diagnostics = []
+        args, cfg = load_config(options.config[0], diagnostics=diagnostics)
+        args.diagnostics = diagnostics
+        args.shot_mode = 'shots' in cfg
         build(args, cfg)
     except (OSError, ValueError, TypeError, KeyError, IndexError, StopIteration, BadZipFile,
             ParseError, wave.Error, subprocess.SubprocessError) as exc:
-        print(f'Cannot build episode: {exc}', file=sys.stderr)
+        try:
+            write_problems(options.config[0], args, exc)
+        except OSError as error:
+            print(f'Cannot build episode: {exc} (cannot save problems.json: {error})', file=sys.stderr)
         return 1
     return 0
 

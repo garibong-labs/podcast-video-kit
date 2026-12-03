@@ -1,0 +1,341 @@
+"""Synthetic phase-one contracts, from phrase planning through encoded media."""
+import contextlib
+import io
+import json
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import patch
+import wave
+
+from PIL import Image, ImageChops, ImageDraw, ImageFont
+
+from podcast_video_kit import episode, shot_layout as layout
+from podcast_video_kit.config import load_config
+from podcast_video_kit.problems import Problems
+from podcast_video_kit.shot_render import ShotRenderer, face_box
+from podcast_video_kit.shots import evaluate_shots, resolve_shots, states, validate_shots
+from podcast_video_kit.snippets import evaluate, filter_indices, format_values
+from test_episode import cli_fixture, run_episode
+
+
+def anchor(turn=1, phrase=None):
+    return {'turn': turn} if phrase is None else {'turn': turn, 'phrase': phrase}
+
+
+def shot(kind, start=None, steps=(), **fields):
+    return {'from': start or anchor(), 'visual': dict(type=kind, **fields), 'steps': list(steps)}
+
+
+def step(phrase, **actions):
+    return dict(at=anchor(1, phrase), **actions)
+
+
+HOSTS = {'face': {'A': [.5, .5, .38], 'B': [.5, .5, .38]}, 'order': ['B', 'A']}
+
+
+class Planning(unittest.TestCase):
+    def test_raw_phrase_offsets_repeated_phrases_and_unmatched(self):
+        turns = [dict(text='Ｒed.', speaker='A'), dict(text='echo gap echo xxx', speaker='B')]
+        words = [(0, .3, 'red'), (1, 1.4, 'echo'), (2, 2.3, 'gap'), (3, 3.4, 'echo')]
+        match = episode._match_alignment(turns, words)
+        times = episode.character_start_times(words, match)
+        self.assertEqual(times[-3:], [None]*3)
+        aligned, *_ = episode._timed_alignment(turns, words, match)
+        rows = [shot('hosts', anchor(2, x)) for x in ('echo', 'gap', 'echo', 'xxx', 'absent', 'gap')]
+        issues = []
+        plan = resolve_shots(rows, aligned, times, issues)
+        self.assertEqual([x['from']['time'] for x in plan], [1, 2, 3])
+        self.assertEqual(plan[-1]['end'], 3.4)
+        self.assertEqual([(p['code'], p['shot'], p['step'], p['turn']) for p in issues], [
+            ('anchor_unmatched_audio', 4, 0, 2), ('anchor_not_found', 5, 0, 2), ('anchor_order', 6, 0, 2)])
+        issues.clear()
+        rows = [shot('hosts', anchor(1, 'ed')), shot('hosts', anchor(2, 'o')),
+                shot('hosts', anchor(1)), shot('hosts', anchor(3))]
+        plan = resolve_shots(rows, aligned, times, issues)
+        self.assertAlmostEqual(plan[0]['from']['time'], .1)
+        self.assertAlmostEqual(plan[1]['from']['time'], 1.3)
+        self.assertEqual([p['code'] for p in issues], ['anchor_order', 'anchor_not_found'])
+
+    def test_partial_match_and_cumulative_equal_time_cuts(self):
+        turns = [dict(text='xyz apples red pears', start=1, end=4)]
+        times = [None]*3 + [1]*6 + [2]*3 + [3]*5
+        snippets = [shot('code', anchor(1, 'xyz apples'), snippet='raw', steps=[
+            step('xyz apples', highlight=[1]), step('red', token='x'), step('pears', highlight=[2])])]
+        issues = []
+        rows = states(resolve_shots(snippets, turns, times, issues), 6)
+        self.assertEqual(issues, [])
+        self.assertEqual([(r['start'], r['end']) for r in rows], [(0,1),(1,2),(2,3),(3,4),(4,6)])
+        self.assertEqual(rows[3]['actions'], {'highlight':[2], 'token':'x'})
+
+    def test_subprocess_supports_statements_final_expression_and_json_subset(self):
+        src = 'def twice(x):\n    return x * 2\nout = []\nfor n in seed:\n    out.append(twice(n))\nout'
+        self.assertEqual(evaluate(src, {'seed': [2, 6]}), [4, 12])
+        self.assertEqual(evaluate('list(filter(lambda n: n > 1, seed))', {'seed':[1,3]}), [3])
+        for invalid in ('import socket\n1', 'open("file")', 'seed.__class__', '1 / 0', 'out = 1',
+                        '[float("inf")]', '{"no": "objects"}', '[[2]]'):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                evaluate(invalid, {'seed': []})
+        with patch('podcast_video_kit.snippets.subprocess.run', side_effect=subprocess.TimeoutExpired('worker', 2)):
+            with self.assertRaisesRegex(ValueError, 'time limit'):
+                evaluate('1', {})
+
+    def test_evaluation_cache_foreign_code_and_display(self):
+        cfg = dict(snippets={'raw':'let x: i32 = 4;', 'calc':'sum(seed)', 'bad':'absent'},
+                   data={'seed':[1,2]}, shots=[shot('code', snippet='raw'), shot('trace', snippet='calc',
+                       input='seed', steps=[step('swap', swap_snippet='bad')]), shot('trace', snippet='calc', input='seed')])
+        issues = []
+        with patch('podcast_video_kit.shots.evaluate', wraps=evaluate) as worker:
+            self.assertEqual(evaluate_shots(cfg, issues), {'calc':3})
+        self.assertEqual(worker.call_count, 2)
+        self.assertEqual((issues[0]['code'], issues[0]['shot'], issues[0]['step']), ('snippet_error', 2, 1))
+        self.assertEqual(format_values([3.125], '{:.1f}'), (['3.1'], True))
+        self.assertEqual(format_values([3.1], '.1f'), (['3.1'], False))
+        for value, spec in [(['a'], '.0f'), ([1], '1000000000d'), ([], '?')]:
+            with self.assertRaises(ValueError):
+                format_values(value, spec)
+
+    def test_filter_detection_preserves_order_and_duplicate_indices(self):
+        self.assertEqual(filter_indices([1,2,2,3], [2,2]), [1,2])
+        self.assertEqual(filter_indices([1,2], []), [])
+        self.assertEqual(filter_indices([1,2], [1,2]), [0,1])
+        self.assertIsNone(filter_indices([1,2,3], [3,1]))
+        self.assertIsNone(filter_indices([1,2], [2,3]))
+
+    def test_schema_accepts_each_text_family_and_rejects_unknowns_and_typed_outputs(self):
+        text = [shot('chapter', label='A', title='T', subtitle='S'),
+                shot('question', number=2, text='Why?', steps=[step('two', related=[1])]),
+                shot('definition', term='tree', text='a plant', steps=[step('tree', examples=['oak'], note='example')]),
+                shot('bullets', title='Trees', items=['oak'], steps=[step('oak', show=1)]),
+                shot('table', columns=['tree'], rows=[['oak']])]
+        issues = []
+        validate_shots(dict(hosts=HOSTS, shots=text), issues)
+        self.assertEqual(issues, [])
+        bad = [shot('trace', snippet='missing', input='seed', output=[999],
+                    steps=[step('bad', display='.1f'), step('worse', reveal_output='true')])]
+        validate_shots(dict(hosts=HOSTS, shots=bad), issues)
+        self.assertEqual({p['code'] for p in issues}, {'unknown_reference','unknown_key','invalid_field'})
+        self.assertTrue(all(p['shot'] == 1 for p in issues))
+
+    def test_layout_specific_caption_grouping_and_skeletons(self):
+        turns = [dict(start=0, end=2, speaker='A')]
+        words = [(0,1,'가'*22),(1,2,'나'*21)]
+        self.assertEqual(len(episode.captions(turns, words)), 1)
+        self.assertEqual(len(episode.captions(turns, words, cue_limit=layout.CUE_LIMIT)), 2)
+        left = layout.skeleton(['foo = []', 'foo.append(2)', 'foo_bar = 3'])
+        right = layout.skeleton(['bar = []', 'bar.append(5)', 'foo_bar = 3'])
+        self.assertEqual([a == b for a,b in zip(left,right)], [True,False,True])
+
+
+class EpisodeFixture(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = root = Path(tmp.name)
+        self.config = root/'episode.json'
+        params = cli_fixture(root, ['Script', 'A: Add one now', 'B: Again'])
+        for speaker, color in [('a', '#ac5555'), ('b', '#547ca3')]:
+            Image.new('RGB', (130, 145), color).save(root/f'{speaker}.png')
+        with wave.open(str(root/'narration.wav'), 'wb') as wav:
+            wav.setparams((1, 2, 24_000, 0, 'NONE', 'not compressed'))
+            wav.writeframes(b'\x00\x10'*24_000)
+        (root/'font.ttf').write_bytes(ImageFont.load_default(size=20).font_bytes)
+        words = [(0.13,.25,'Add'), (.25,.50,' one'), (.50,.65,' now'), (.75,.95,' Again')]
+        (root/'cache.json').write_text(json.dumps({'segments':[{'words':[
+            dict(word=w, start=a, end=b) for a,b,w in words]}]}))
+        self.cfg = dict(params, words_json='cache.json', font='font.ttf', code_font='font.ttf',
+                        hosts=HOSTS, output='out', snippets={'c':'[n + 1 for n in seed]'}, data={'seed':[2,5]},
+                        shots=[shot('trace', snippet='c', input='seed', steps=[step('one', reveal_output=True)])])
+
+    def run_cli(self, expected=0, **updates):
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(run_episode(self.root, self.cfg, **updates), expected, err.getvalue())
+        return self.root/updates.get('output', 'out')
+
+    def test_show_relative_paths_collision_aggregate_and_mode_conflicts(self):
+        shared = self.root/'shared'
+        shared.mkdir()
+        show = {'portrait_a':'a.png','code_font':'code.ttf','hosts':HOSTS}
+        (shared/'show.json').write_text(json.dumps(show))
+        self.config.write_text(json.dumps(self.cfg | {'show':'shared/show.json','preview':10,
+            'preview_turns':[1,2], 'scenes':[], 'storyboard':True, 'rogue':5}))
+        with self.assertRaises(Problems) as info:
+            load_config(self.config)
+        self.assertGreaterEqual(len(info.exception.entries), 7)
+        cfg = {k:v for k,v in self.cfg.items() if k not in show}
+        self.config.write_text(json.dumps(cfg | {'show':'shared/show.json','preview':900}))
+        args, presentation = load_config(self.config)
+        self.assertEqual((args.portrait_a, args.code_font), (shared/'a.png',shared/'code.ttf'))
+        self.assertEqual(args.portrait_b, self.root/'b.png')
+        self.assertEqual(presentation['hosts'], HOSTS)
+
+    def test_schema_and_independent_planning_problems_in_one_run(self):
+        cfg = [shot('hosts', typo=True), shot('hosts', anchor(1, 'missing')),
+               shot('trace', snippet='bad', input='seed')]
+        folder = self.run_cli(1, plan_only=True, shots=cfg, snippets={'bad':'1 / 0'})
+        rows = json.loads((folder/'problems.json').read_text())
+        self.assertEqual({p['code'] for p in rows}, {'unknown_key','anchor_not_found','snippet_error'})
+        self.assertTrue((folder/'turns.txt').is_file())
+
+    def test_plan_only_outputs_absolute_seconds_and_no_images(self):
+        folder = self.run_cli(plan_only=True)
+        plan = json.loads((folder/'plan.json').read_text())
+        self.assertEqual(plan['shots'][0]['steps'][0]['at']['time'], .25)
+        self.assertEqual(plan['shots'][0]['end'], .65)
+        self.assertEqual(plan['snippet_outputs'], {'c':[3,6]})
+        self.assertEqual((folder/'turns.txt').read_text().splitlines()[1], '2\tB\t0.750000\t0.950000\tAgain')
+        self.assertEqual(list(folder.glob('*.png')), [])
+
+    def test_card_caption_occlusion_and_future_type_preflight(self):
+        src = 'W'*250
+        self.cfg['snippets'] = {'big':src}
+        self.cfg['shots'] = [shot('code', snippet='big'), shot('values', anchor(1,'now'), name='v', data='seed'),
+                             shot('chapter', anchor(2), label='X', title='Y', subtitle='Z')]
+        original = layout.Material.layer
+        def with_corner(material, state):
+            layer = original(material, state)
+            ImageDraw.Draw(layer).text((135, 507), 'corner', fill='black')
+            return layer
+        with patch.object(layout.Material, 'layer', with_corner):
+            folder = self.run_cli(1, storyboard=True)
+        rows = json.loads((folder/'problems.json').read_text())
+        self.assertEqual({p['code'] for p in rows}, {'occlusion','not_implemented','card_overflow'})
+        overlap = next(p for p in rows if p['code']=='occlusion')
+        self.assertEqual((overlap['shot'],overlap['step'],overlap['turn'],overlap['time']), (2,0,1,.5))
+        self.assertLess(overlap['bbox'][0], overlap['bbox'][2])
+        self.assertFalse((folder/'audio.m4a').exists())
+        # Only cues in the window are fitted. A single long ASR token cannot be regrouped.
+        cache = json.loads((self.root/'cache.json').read_text())
+        cache['segments'][0]['words'][-1]['word'] += 'q'*250
+        (self.root/'cache.json').write_text(json.dumps(cache))
+        cfg = [shot('values', name='seed', data='seed')]
+        self.run_cli(storyboard=True, preview_turns=[1,1], output='first', shots=cfg)
+        folder = self.run_cli(1, storyboard=True, output='second', shots=cfg)
+        self.assertIn('caption_overflow', {p['code'] for p in json.loads((folder/'problems.json').read_text())})
+
+    def test_visible_future_cards_only_and_exact_storyboard_states(self):
+        rows = self.cfg['shots']+[shot('chapter', anchor(2), label='L',title='T',subtitle='S')]
+        folder = self.run_cli(storyboard=True, preview_turns=[1,1], shots=rows)
+        frames = sorted(folder.glob('state-*.png'))
+        self.assertEqual(len(frames), 2)
+        with Image.open(frames[0]) as initial, Image.open(frames[1]) as revealed:
+            self.assertEqual(initial.size, layout.SIZE)
+            self.assertIsNotNone(ImageChops.difference(initial,revealed).crop((300,330,980,450)).getbbox())
+            self.assertEqual(initial.getpixel((150,630)), (58,86,114))  # logical B, dimmed
+            self.assertEqual(initial.getpixel((1130,500)), (255,203,129))  # A's ring
+        self.assertTrue((folder/'hosts-check.png').is_file())
+        self.assertTrue((folder/'storyboard.png').is_file())
+        self.assertFalse(any(folder.glob('*.wav')))
+        self.assertFalse(any(folder.glob('*.m4a')))
+        self.assertFalse(any(folder.glob('*.mp4')))
+
+    def test_material_marks_token_skeleton_filter_and_conditional_format_note(self):
+        snippets = {'first':'tot = []\ntot.append(2)', 'second':'res = []\nres.append(3)',
+                    'filtered':'seed[1:]', 'rounded':'[2.125, 3.5]'}
+        material = layout.Material(self.root/'font.ttf', self.root/'font.ttf',
+                                   {'snippets':snippets, 'data':{'seed':[2,5]}},
+                                   {'filtered':[5], 'rounded':[2.125,3.5]})
+        def draw(visual, **actions):
+            return material.layer(dict(visual=visual, actions=actions))
+        code = dict(type='code', snippet='first', caption='a new list')
+        highlighted = draw(code, highlight=[2])
+        underlined = draw(code, highlight=[2], token='append')
+        self.assertIsNotNone(ImageChops.difference(highlighted,underlined).getbbox())
+        caption = draw(code, highlight=[2], reveal_caption=True)
+        self.assertIsNotNone(ImageChops.difference(highlighted,caption).crop((40,415,1240,500)).getbbox())
+        compared = draw(dict(type='code_compare', left='first', right='second', titles=['a','b']),
+                        mark_same=True, mark_diff=True)
+        colors = {rgb for _,rgb in compared.getcolors(compared.width*compared.height)}
+        from PIL import ImageColor
+        self.assertTrue({ImageColor.getrgb(layout.SAME),ImageColor.getrgb(layout.DIFF)} <= colors)
+        trace = dict(type='trace', snippet='filtered', input='seed')
+        filtered = draw(trace, reveal_output=True)
+        colors = {rgb for _,rgb in filtered.getcolors(filtered.width*filtered.height)}
+        self.assertIn(ImageColor.getrgb(layout.DROP_INK), colors)
+        swap = dict(reveal_output=True, swap_snippet='rounded', display='.1f')
+        note = draw(trace, **swap, display_note='rounded')
+        other = draw(trace, **swap, display_note='another note')
+        self.assertIsNotNone(ImageChops.difference(note, other).getbbox())
+        material.outputs['rounded'] = [2.1,3.5]
+        self.assertIsNone(ImageChops.difference(draw(trace, **swap, display_note='A'),
+                                                draw(trace, **swap, display_note='B')).getbbox())
+
+    def test_optional_studio_and_gradient_fallback(self):
+        from podcast_video_kit.shot_render import Hosts
+        self.config.write_text(json.dumps(self.cfg))
+        args, cfg = load_config(self.config)
+        args.output.mkdir()
+        issues = []
+        hosts = Hosts(args,cfg,issues)
+        left, right = hosts.draw(None,'A',0), hosts.draw(None,'B',0)
+        self.assertEqual(left.getpixel((320,200)), (84,124,163))
+        self.assertEqual(right.getpixel((960,200)), (172,85,85))
+        self.assertEqual(left.getpixel((0,0)), layout.GRADIENT_TOP)
+        studio = Image.new('RGB', (128,72), (200,100,80))
+        args.studio_wide = self.root/'studio.png'
+        studio.save(args.studio_wide)
+        hosts = Hosts(args,cfg,issues)
+        self.assertEqual(issues, [])
+        self.assertEqual(hosts.draw(None,'B',0).getpixel((10,10)), (200,100,80))
+        self.assertEqual(hosts.background.getpixel((10,10)), (90,45,36))
+
+    def test_invalid_inputs_keep_independent_agent_feedback(self):
+        self.cfg.update(snippets=4, hosts={'order':['A','A']}, shots=[
+            shot('trace', anchor(1,'missing'), snippet='unknown', input='seed'),
+            shot('values', name='too wide', data='many')], data={'seed':[2,3],'many':list(range(9))})
+        folder = self.run_cli(1, storyboard=True)
+        rows = json.loads((folder/'problems.json').read_text())
+        self.assertTrue({'unknown_reference','invalid_field','anchor_not_found','card_overflow'}
+                        <= {p['code'] for p in rows})
+        self.assertFalse((folder/'storyboard.png').exists())
+
+    def test_face_bounds_exif_mouth_poses_live_ring_and_transition_pixels(self):
+        source = Image.new('RGBA', (130,160), '#aa6040')
+        draw = ImageDraw.Draw(source)
+        draw.rectangle((52,82,78,87), fill='black')
+        tagged = Image.Exif()
+        tagged[274] = 6
+        source.transpose(Image.Transpose.ROTATE_90).save(self.root/'a.png', exif=tagged)
+        self.assertEqual(face_box(source, [.5,.5,.4]), (13,28,117,132))
+        with self.assertRaises(ValueError):
+            face_box(source, [.5,.1,.4])
+        self.cfg['mouth_motion'] = {'A':[.5,.53,.2]}
+        self.cfg['shots'] = [shot('values', anchor(1,'one'), name='N', data='seed')]
+        self.config.write_text(json.dumps(self.cfg))
+        args, cfg = load_config(self.config)
+        args.output.mkdir()
+        turns = [{'start':0,'end':1,'speaker':'A'}]
+        cues = [dict(start=.4,end=.6,speaker='A',text='active')]
+        row = dict(visual=cfg['shots'][0]['visual'], steps=[], end=.75)
+        rows = states([dict(row, **{'from':{'time':.25,'turn':1}})], 1)
+        issues = []
+        r = ShotRenderer(args, cfg, args.font, turns, cues, [], rows, {}, (0,1), issues)
+        self.assertEqual(issues, [])
+        for time in (0,.125,.25,.65,.75):
+            self.assertEqual(r.at(time).mode,'RGB')
+        self.assertEqual(r.at(.125).getpixel((640,40)), Image.blend(r.at(0), r.at(.25), .5).getpixel((640,40)))
+        self.assertIsNotNone(ImageChops.difference(r.at(.3,0),r.at(.3,.5)).crop((1005,505,1255,720)).getbbox())
+        self.assertIsNotNone(ImageChops.difference(r.at(.4),r.at(.3)).crop(layout.CAPTION).getbbox())
+        r.storyboard(args.output)
+        with Image.open(args.output/'state-0002.png') as rendered:
+            self.assertIsNone(ImageChops.difference(rendered, r.at(.25)).getbbox())
+
+    @unittest.skipUnless(shutil.which('ffmpeg') and shutil.which('ffprobe'), 'needs FFmpeg')
+    def test_preview_and_full_encode_verify_aac_and_exact_turn_window(self):
+        folder = self.run_cli(preview_turns=[1,1])
+        report = json.loads((folder/'verification.json').read_text())
+        self.assertEqual((report['mode'],report['preview_offset'],report['frames'],report['decode']),
+                         ('preview', .13, 13, 'PASS'))
+        self.assertAlmostEqual(report['audio_seconds'], .52, delta=.05)
+        folder = self.run_cli(output='full')
+        report = json.loads((folder/'verification.json').read_text())
+        self.assertEqual((report['frames'],report['mode'],report['decode']), (24,'full','PASS'))
+        self.assertEqual(len(report['aac_sha256']),64)
+        self.assertTrue((folder/'hosts-check.png').is_file())
+
+    def test_preview_turn_number_checked_after_alignment(self):
+        folder = self.run_cli(1, preview_turns=[1,3])
+        self.assertTrue((folder/'turns.txt').is_file())
+        self.assertEqual(json.loads((folder/'problems.json').read_text())[0]['code'], 'invalid_window')

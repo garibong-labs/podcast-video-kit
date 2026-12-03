@@ -1,6 +1,6 @@
 # Podcast Video Kit
 
-A local command-line tool that turns a Word script, a WAV recording, and two portraits into a 2D podcast video with automatic subtitles, optional mouth motion, and concept cards. No cloud service or Blender required.
+A local command-line tool that turns a Word script, a WAV recording, and two portraits into a 2D podcast video with automatic subtitles, optional mouth motion, and concept cards. A phrase-anchored shot list can also show code, comparisons, and computed values with both hosts on screen. No cloud service or Blender required.
 
 ## Technical specs
 

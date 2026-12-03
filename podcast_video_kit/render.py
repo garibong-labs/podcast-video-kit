@@ -105,10 +105,10 @@ class _Timeline:
         i = bisect_right(self.starts, time) - 1
         return i if i >= 0 and time < self.ends[i] else -1
 
-    def visible(self, frames: range, fps: float) -> Iterator[tuple[int, float]]:
+    def visible(self, frames: range, fps: float, origin: float = 0) -> Iterator[tuple[int, float]]:
         """Yield each sampled row's original index and its last sampled time."""
         def time(index: int) -> float:
-            return index / fps
+            return origin + index / fps
 
         for i, (start, end) in enumerate(zip(self.starts, self.ends)):
             stop = bisect_left(frames, end, key=time)
@@ -227,55 +227,8 @@ class _Text:
                       fill=fill, font=self.font, anchor="ls")
 
 
-class Renderer:
-    """Deterministic frame renderer; see the module docstring for the input contract."""
-
-    def __init__(
-        self, portrait_a: Path, portrait_b: Path, font_path: Path, title: str,
-        turns: list[dict], cues: list[dict], scenes: list[dict], fps: float = 24,
-        *, unmatched_words: Iterable[dict] = (), frame_window: range | None = None,
-        mouth_motion: dict | None = None,
-    ) -> None:
-        self._fps = float(fps)
-        if not (0 < self._fps < math.inf):
-            raise ValueError("fps must be positive and finite")
-        self._turns = _Timeline.build("turns", turns)
-        self._cues = _Timeline.build("cues", cues)
-        self._scenes = _Timeline.build("scenes", scenes)
-        self._unmatched_words = _Timeline.build("unmatched words", unmatched_words)
-        self._frame_window = frame_window
-        self._font_path = font_path
-        self._fonts: dict[int, ImageFont.FreeTypeFont] = {}
-        self._title = self._fit(title, 888, 47, _TITLE_FONT_SIZE, 20, "episode title", max_lines=1)
-        if frame_window is None:
-            caption_indices = range(len(self._cues.rows))
-            scene_indices = range(len(self._scenes.rows))
-        else:
-            caption_indices = [i for i, _ in self._cues.visible(frame_window, self._fps)]
-            # A sampled card can have zero opacity only at its opening instant.
-            scene_indices = [i for i, time in self._scenes.visible(frame_window, self._fps)
-                             if self._scene_mix(i, time) > 0]
-        self._caption_text = [None] * len(self._cues.rows)
-        for i in caption_indices:
-            row, start = self._cues.rows[i], self._cues.starts[i]
-            self._caption_text[i] = self._fit(
-                row["text"], 976 if row["speaker"] else 1104,
-                132, 36, 19, f"caption at {start:g}s", preserve_spacing=True,
-            )
-        self._scene_text = [None] * len(self._scenes.rows)
-        for i in scene_indices:
-            self._scene_text[i] = self._layout_concept(self._scenes.starts[i], self._scenes.rows[i])
-        self._studio = _gradient(_SIZE, (26, 45, 54), (13, 25, 34))
-        points = parse_mouth_motion(mouth_motion) if mouth_motion is not None else {}
-        studios, mouths = {}, {}
-        for speaker, path in (("A", portrait_a), ("B", portrait_b)):
-            studios[speaker], mouths[speaker] = _read_portrait(path, points.get(speaker), speaker)
-        # Seven static frames: idle wide, live wide for either host, and quiet/live
-        # close frames for either host. Source images are released after setup.
-        self._room_frames = self._make_rooms(studios)
-        self._mouth_patches = self._make_mouth_patches(studios, mouths)
-        self._last_scene: tuple[int, Image.Image] | None = None
-        self._last_caption: tuple[int, int, Image.Image] | None = None
+class TextFitter:
+    """Measure and wrap all ink using the selected episode font."""
 
     def _font(self, size: int) -> ImageFont.FreeTypeFont:
         if size not in self._fonts:
@@ -314,6 +267,58 @@ class Renderer:
             if block_height <= height:
                 yield _Text(font, tuple((line, box[0]) for line, box in zip(lines, boxes)),
                             step, top, block_height)
+
+
+class Renderer(TextFitter):
+    """Deterministic frame renderer; see the module docstring for the input contract."""
+
+    def __init__(
+        self, portrait_a: Path, portrait_b: Path, font_path: Path, title: str,
+        turns: list[dict], cues: list[dict], scenes: list[dict], fps: float = 24,
+        *, unmatched_words: Iterable[dict] = (), frame_window: range | None = None,
+        mouth_motion: dict | None = None, time_origin: float = 0,
+    ) -> None:
+        self._time_origin = time_origin
+        self._fps = float(fps)
+        if not (0 < self._fps < math.inf):
+            raise ValueError("fps must be positive and finite")
+        self._turns = _Timeline.build("turns", turns)
+        self._cues = _Timeline.build("cues", cues)
+        self._scenes = _Timeline.build("scenes", scenes)
+        self._unmatched_words = _Timeline.build("unmatched words", unmatched_words)
+        self._frame_window = frame_window
+        self._font_path = font_path
+        self._fonts: dict[int, ImageFont.FreeTypeFont] = {}
+        self._title = self._fit(title, 888, 47, _TITLE_FONT_SIZE, 20, "episode title", max_lines=1)
+        if frame_window is None:
+            caption_indices = range(len(self._cues.rows))
+            scene_indices = range(len(self._scenes.rows))
+        else:
+            caption_indices = [i for i, _ in self._cues.visible(frame_window, self._fps, time_origin)]
+            # A sampled card can have zero opacity only at its opening instant.
+            scene_indices = [i for i, time in self._scenes.visible(frame_window, self._fps, time_origin)
+                             if self._scene_mix(i, time) > 0]
+        self._caption_text = [None] * len(self._cues.rows)
+        for i in caption_indices:
+            row, start = self._cues.rows[i], self._cues.starts[i]
+            self._caption_text[i] = self._fit(
+                row["text"], 976 if row["speaker"] else 1104,
+                132, 36, 19, f"caption at {start:g}s", preserve_spacing=True,
+            )
+        self._scene_text = [None] * len(self._scenes.rows)
+        for i in scene_indices:
+            self._scene_text[i] = self._layout_concept(self._scenes.starts[i], self._scenes.rows[i])
+        self._studio = _gradient(_SIZE, (26, 45, 54), (13, 25, 34))
+        points = parse_mouth_motion(mouth_motion) if mouth_motion is not None else {}
+        studios, mouths = {}, {}
+        for speaker, path in (("A", portrait_a), ("B", portrait_b)):
+            studios[speaker], mouths[speaker] = _read_portrait(path, points.get(speaker), speaker)
+        # Seven static frames: idle wide, live wide for either host, and quiet/live
+        # close frames for either host. Source images are released after setup.
+        self._room_frames = self._make_rooms(studios)
+        self._mouth_patches = self._make_mouth_patches(studios, mouths)
+        self._last_scene: tuple[int, Image.Image] | None = None
+        self._last_caption: tuple[int, int, Image.Image] | None = None
 
     def _label(self, draw: ImageDraw.ImageDraw, x: int, y: int, text: str,
                fill: str, size: int = 19) -> None:
@@ -524,7 +529,7 @@ class Renderer:
             raise ValueError("frame index must be non-negative")
         if self._frame_window is not None and index not in self._frame_window:
             raise ValueError("frame index falls outside the renderer's window")
-        time = index / self._fps
+        time = self._time_origin + index / self._fps
         scene = self._scenes.at(time)
         mix = self._scene_mix(scene, time) if scene >= 0 else 0.0
         if mix == 0.0:
