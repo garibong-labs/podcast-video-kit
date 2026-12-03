@@ -12,6 +12,8 @@ python -m compileall -q podcast_video_kit tools reference tests
 
 CI runs on Python 3.11 and 3.14. Synthetic tests cover manifest validation, script and timing handling, caption visibility, and preview/full encodes with decode and AAC verification. Media smoke tests require FFmpeg, ffprobe, and a suitable local font. CI does not use private media or download Whisper models. For a real run, inspect `plan.json` and `verification.json`, then play the preview to check captions, audio, and mouth alignment.
 
+For a script-caption run, use `python -m tools.check_caption_runs OUTPUT` to check the exported SRT against the plan. The check compares each timed code run with every cue and reports split runs and unlabeled cues inside spoken sentences. Cue numbers start at one.
+
 ## Historical initial-import validation
 
 Validated locally on macOS arm64 with Python 3.14, Pillow 12.1.1, NumPy 2.4.3 and installed FFmpeg/ffprobe.

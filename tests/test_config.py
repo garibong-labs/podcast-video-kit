@@ -67,7 +67,7 @@ class ConfigTests(unittest.TestCase):
             ({'whisper_model': 'small.pt'}, 'exactly one of words_json or whisper_model'),
             ({'words_json': None}, 'words_json must be a nonempty path'),
             ({'preview': True}, 'preview must be a number'),
-            ({'preview': 121}, 'preview must be a number'),
+            ({'preview': 901}, 'preview must be a number'),
             ({'preview': 1, 'preview_start': -.01}, 'preview_start must be a number'),
             ({'preview_start': 0}, 'preview_start requires preview'),
             ({'preview': 1, 'plan_only': True}, 'plan_only and preview cannot both be set'),

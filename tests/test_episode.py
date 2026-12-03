@@ -324,8 +324,8 @@ class PlanningTests(unittest.TestCase):
                         self.assertRegex(error.getvalue(), r'segments\[0\]\.text does not match its timed words')
                     command.assert_called_once()
                 self.assertEqual(cache.read_bytes(), raw)
-                self.assertFalse(list((root/'imported').iterdir()))
-                self.assertEqual({p.name for p in (root/'generated').iterdir()}, {'words.json'})
+                self.assertEqual({p.name for p in (root/'imported').iterdir()}, {'problems.json'})
+                self.assertEqual({p.name for p in (root/'generated').iterdir()}, {'words.json', 'problems.json'})
                 self.assertEqual((root/'generated'/'words.json').read_bytes(), raw)
                 words += [{'start': .4, 'end': .7, 'word': ' why'}, {'start': .7, 'end': 1, 'word': ' blue'}]
                 docx(root/'script.docx', ['Script', 'A: Red blue'])
@@ -472,7 +472,7 @@ class PlanningTests(unittest.TestCase):
                 self.assertEqual(run_episode(checkout, args), 0)
             self.assertFalse(locations[0].exists())
             self.assertEqual(json.loads((run/'words.json').read_text()), expected)
-            self.assertEqual({p.name for p in run.iterdir()}, {'words.json', 'plan.json', 'captions.srt'})
+            self.assertEqual({p.name for p in run.iterdir()}, {'words.json', 'plan.json', 'captions.srt', 'turns.txt'})
 
     def test_zero_duration_imported_word_fails_before_alignment_without_copying(self):
         src = {'segments': [{'words': [{'start': .3, 'end': .3, 'word': 'hi'},
@@ -491,7 +491,7 @@ class PlanningTests(unittest.TestCase):
                 self.assertEqual(run_episode(p, args), 1)
             self.assertRegex(error.getvalue(), r'segments\[0\]\.words\[0\] has no positive duration')
             self.assertEqual(json.loads((p/'input.json').read_text()), src)
-            self.assertFalse(list((p/'run').iterdir()))
+            self.assertEqual({item.name for item in (p/'run').iterdir()}, {'problems.json'})
 
     def test_cli_repairs_multiple_zero_spans_without_rewriting_raw_cache(self):
         def word(start, end, text):
