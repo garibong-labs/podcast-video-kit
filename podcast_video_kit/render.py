@@ -46,7 +46,8 @@ import unicodedata
 from PIL import Image, ImageChops, ImageDraw, ImageFont
 
 from .problems import Problems, problem
-from .mouth import MouthFrames, POSE_COUNT, mouth_level, parse_mouth_motion, read_portrait
+from .mouth import (MouthFrames, POSE_COUNT, mouth_level, parse_mouth_frame_fit, parse_mouth_motion,
+                    read_portrait)
 
 
 _SIZE = (1280, 720)
@@ -142,8 +143,8 @@ def _load_portrait(path: Path) -> Image.Image:
     return _read_portrait(path)[0]
 
 
-def _read_portrait(path, point=None, speaker=None, frames=None):
-    portrait, bounds, mouth = read_portrait(path, point, speaker, frames)
+def _read_portrait(path, point=None, speaker=None, frames=None, fit=None):
+    portrait, bounds, mouth = read_portrait(path, point, speaker, frames, fit)
     if bounds != (0, 0, *portrait.size):
         portrait = portrait.crop(bounds)
     return portrait, mouth
@@ -273,6 +274,7 @@ class Renderer(TextFitter):
         turns: list[dict], cues: list[dict], scenes: list[dict], fps: float = 24,
         *, unmatched_words: Iterable[dict] = (), frame_window: range | None = None,
         mouth_motion: dict | None = None, mouth_frames: dict | None = None,
+        mouth_frame_fit: dict | None = None,
         time_origin: float = 0, caption_lines: int | None = None,
     ) -> None:
         self._time_origin = time_origin
@@ -315,10 +317,11 @@ class Renderer(TextFitter):
             self._scene_text[i] = self._layout_concept(self._scenes.starts[i], self._scenes.rows[i])
         self._studio = _gradient(_SIZE, (26, 45, 54), (13, 25, 34))
         points = parse_mouth_motion(mouth_motion) if mouth_motion is not None else {}
+        fits = parse_mouth_frame_fit(mouth_frame_fit) if mouth_frame_fit is not None else {}
         studios, mouths, resting = {}, {}, {}
         for speaker, path in (("A", portrait_a), ("B", portrait_b)):
             studios[speaker], mouths[speaker] = _read_portrait(
-                path, points.get(speaker), speaker, (mouth_frames or {}).get(speaker))
+                path, points.get(speaker), speaker, (mouth_frames or {}).get(speaker), fits.get(speaker))
             mouth = mouths[speaker]
             resting[speaker] = (mouth.pose(studios[speaker], 0) if isinstance(mouth, MouthFrames)
                                 else studios[speaker])

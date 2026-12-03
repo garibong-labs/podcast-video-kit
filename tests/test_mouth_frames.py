@@ -9,7 +9,7 @@ from PIL import Image, ImageChops, ImageDraw, ImageFont
 
 from podcast_video_kit import shot_layout as layout
 from podcast_video_kit.config import load_config
-from podcast_video_kit.mouth import (MAX_RING_RESIDUAL, MAX_RING_TONE, RingScores,
+from podcast_video_kit.mouth import (MAX_RING_RESIDUAL, MAX_RING_TONE, FrameFit, RingScores,
                                      _frame_regions, _tone_match, read_portrait)
 from podcast_video_kit.problems import Problems
 from podcast_video_kit.render import Renderer
@@ -200,6 +200,115 @@ class MouthFrameTests(unittest.TestCase):
         self.assertEqual(issues[-1]['measure'], 'residual')
         self.assertGreater(issues[-1]['value'], MAX_RING_RESIDUAL)
         self.assertFalse((args.output/'hosts-check.png').exists())
+
+    def test_frame_fit_schema_and_declaring_rules(self):
+        self.show['mouth_frame_fit'] = {'B': {'radii': [1.2, 0.9], 'center_y': 0.2, 'max_tone': 20, 'max_residual': 5}}
+        self.assertEqual(self.load()[1]['mouth_frame_fit'], self.show['mouth_frame_fit'])
+        for fit in ({}, {'C': {'max_tone': 20}}, {'A': {}}, {'A': {'radii': [1]}}, {'A': {'radii': [0, 1]}},
+                    {'A': {'radii': [1, 4]}}, {'A': {'center_y': 1.5}}, {'A': {'max_tone': True}},
+                    {'A': {'max_residual': 0}}, {'A': {'limit': 3}}, {'A': [1, 2]}):
+            self.show['mouth_frame_fit'] = fit
+            with self.subTest(fit=fit), self.assertRaisesRegex(Problems, 'mouth_frame_fit'):
+                self.load()
+        self.show['mouth_frame_fit'] = {'A': {'max_tone': 20}}
+        self.episode['mouth_frame_fit'] = {'A': {'max_tone': 20}}
+        with self.assertRaisesRegex(Problems, 'both show and episode'):
+            self.load()
+        del self.episode['mouth_frame_fit'], self.show['mouth_frames']['A']
+        with self.assertRaisesRegex(Problems, r'mouth_frame_fit\.A requires mouth_frames\.A'):
+            self.load()
+
+    def test_frame_fit_radii_and_centre_move_the_composited_region(self):
+        args, cfg = self.load()
+        paths = cfg['mouth_frames']['A']
+        with Image.open(paths[1]) as source:
+            frame = source.copy()
+        # Outside the default ellipse and its ring, inside the core of a wider one.
+        frame.putpixel((148, 82), (255, 255, 255))
+        frame.save(paths[1])
+        original, _, default = read_portrait(args.portrait_a, self.point, 'A', paths)
+        self.assertEqual(default.pose(original, 1).getpixel((148, 82)), original.getpixel((148, 82)))
+        self.assertEqual(default.fit, FrameFit())
+        fit = FrameFit(radii=(1.5, 1.2), center_y=0.0)
+        _, _, wide = read_portrait(args.portrait_a, self.point, 'A', paths, fit)
+        posed = wide.pose(original, 1)
+        self.assertEqual(posed.getpixel((148, 82)), (255, 255, 255, 255))
+        y, x = np.ogrid[:160, :240]
+        outside = ((x+.5-120)/36)**2 + ((y+.5-80)/28.8)**2 >= 1
+        np.testing.assert_array_equal(np.asarray(posed)[outside], np.asarray(original)[outside])
+        self.assertEqual(wide.fit, fit)
+        self.assertIn('defaults', FrameFit().describe())
+        self.assertIn('show override: radii, center_y', fit.describe())
+
+    def test_frame_fit_limits_replace_the_defaults(self):
+        args, cfg = self.load()
+        base = np.full((160, 240, 3), 128, dtype='uint8')
+        Image.fromarray(base).save(args.portrait_a)
+        paths = cfg['mouth_frames']['A']
+        for path in paths:
+            Image.fromarray(base).save(path)
+        grain = base.copy()
+        grain[:, ::2] += 2
+        grain[:, 1::2] -= 2
+        Image.fromarray(grain).save(paths[1])
+        Image.fromarray(base + 20).save(paths[2])
+        with self.assertRaises(Problems) as cm:
+            read_portrait(args.portrait_a, self.point, 'A', paths)
+        self.assertEqual([(p['index'], p['measure'], p['limit']) for p in cm.exception.entries],
+                         [(2, 'tone', MAX_RING_TONE)])
+        _, _, frames = read_portrait(args.portrait_a, self.point, 'A', paths, FrameFit(max_tone=25))
+        self.assertAlmostEqual(frames.scores[2].tone, 20)
+        with self.assertRaises(Problems) as cm:
+            read_portrait(args.portrait_a, self.point, 'A', paths, FrameFit(max_tone=25, max_residual=1))
+        self.assertEqual([(p['code'], p['index'], p['measure'], p['limit']) for p in cm.exception.entries],
+                         [('mouth_frame_misaligned', 1, 'residual', 1)])
+
+    def test_show_fit_reaches_the_shot_and_legacy_renderers(self):
+        with Image.open(self.shared/'A.png') as original:
+            Image.fromarray(np.asarray(original) + 20).save(self.shared/'A_2.png')
+        args, cfg = self.load()
+        args.output.mkdir()
+        issues = []
+        ShotRenderer(args, cfg, self.font, [], [], [], states([], 1), {}, (0, 1), issues)
+        self.assertEqual([(p['code'], p['voice'], p['index'], p['measure']) for p in issues],
+                         [('mouth_frame_misaligned', 'A', 2, 'tone')])
+        self.show['mouth_frame_fit'] = {'A': {'max_tone': 25}}
+        args, cfg = self.load()
+        issues = []
+        ShotRenderer(args, cfg, self.font, [], [], [], states([], 1), {}, (0, 1), issues)
+        self.assertEqual(issues, [])
+        turns = [dict(start=0, end=7, speaker='A')]
+        legacy = dict(mouth_motion=cfg['mouth_motion'], mouth_frames=cfg['mouth_frames'])
+        with self.assertRaisesRegex(Problems, 'ring tone'):
+            Renderer(args.portrait_a, args.portrait_b, self.font, 'Show', turns, [], [], **legacy)
+        Renderer(args.portrait_a, args.portrait_b, self.font, 'Show', turns, [], [], **legacy,
+                 mouth_frame_fit=cfg['mouth_frame_fit'])
+
+    def test_full_frame_view_needs_landscape_portraits_with_face_and_mouth_in_view(self):
+        del self.show['mouth_frames']
+        args, cfg = self.load()
+        args.output.mkdir()
+
+        def problems(cfg):
+            issues = []
+            ShotRenderer(args, cfg, self.font, [], [], [], states([], 1), {}, (0, 1), issues)
+            return [(p['code'], p['voice'], p.get('part')) for p in issues]
+
+        self.assertEqual(problems(cfg), [])
+        # The centred 16:9 area of a 240 x 160 portrait spans rows 12.5 to 147.5.
+        low_mouth = dict(cfg, mouth_motion={'A': [.5, .9, .10], 'B': self.point})
+        self.assertEqual(problems(low_mouth), [('host_outside_view', 'A', 'mouth')])
+        high_face = dict(cfg, hosts={'face': {'A': [.5, .5, .25], 'B': [.5, .04, .02]}})
+        self.assertEqual(problems(high_face), [('host_outside_view', 'B', 'face')])
+        for size in ((160, 240), (200, 200)):
+            Image.new('RGB', size, '#d0a080').save(args.portrait_a)
+            with self.subTest(size=size):
+                self.assertEqual(problems(dict(cfg, mouth_motion={'B': self.point})),
+                                 [('portrait_not_landscape', 'A', None)])
+        # A studio image replaces the full-frame portrait view, so nothing is cropped.
+        Image.new('RGB', (128, 72), '#405060').save(self.shared/'studio.png')
+        args.studio_wide = self.shared/'studio.png'
+        self.assertEqual(problems(dict(cfg, mouth_motion={'B': self.point})), [])
 
     def test_shot_selection_in_both_views(self):
         args, cfg = self.load()

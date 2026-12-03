@@ -83,6 +83,8 @@ class Mouth:
         return result
 
 
+# Defaults for one show's portraits. A show may override the four FrameFit
+# values per voice with mouth_frame_fit.
 # Ellipse radii in lip widths on the EXIF-oriented portrait.
 FRAME_RADII = (0.95, 0.60)
 FRAME_CENTER_Y = 0.10   # Lip widths below the landmark to clear the nose shadow.
@@ -105,12 +107,68 @@ class RingScores:
     residual: float
 
 
+@dataclass(frozen=True)
+class FrameFit:
+    """Compositing ellipse and ring limits for one voice's mouth frames."""
+    radii: tuple[float, float] = FRAME_RADII
+    center_y: float = FRAME_CENTER_Y
+    max_tone: float = MAX_RING_TONE
+    max_residual: float = MAX_RING_RESIDUAL
+
+    def describe(self):
+        """One line for the inspection sheet, naming any show overrides."""
+        text = (f'ellipse {self.radii[0]:g} x {self.radii[1]:g}, centre {self.center_y:+g}'
+                f'   |   limits: tone {self.max_tone:g}, residual {self.max_residual:g}')
+        default = FrameFit()
+        changed = [name for name in ('radii', 'center_y', 'max_tone', 'max_residual')
+                   if getattr(self, name) != getattr(default, name)]
+        return text + (f'   |   show override: {", ".join(changed)}' if changed else '   |   defaults')
+
+
+def _number(value, low, high, *, open_low=False):
+    return (type(value) in (int, float) and math.isfinite(value)
+            and (low < value if open_low else low <= value) and value <= high)
+
+
+def parse_mouth_frame_fit(value):
+    """Validate per-voice overrides and return a FrameFit for each named voice."""
+    if not isinstance(value, dict) or not value or value.keys() - {'A', 'B'}:
+        raise ValueError('mouth_frame_fit must be an object with A and/or B settings')
+    result = {}
+    for speaker, raw in value.items():
+        name = f'mouth_frame_fit.{speaker}'
+        if not isinstance(raw, dict) or not raw:
+            raise ValueError(f'{name} must set at least one of radii, center_y, max_tone, max_residual')
+        if unknown := sorted(raw.keys() - {'radii', 'center_y', 'max_tone', 'max_residual'}):
+            raise ValueError(f'{name} has unknown keys: {", ".join(map(repr, unknown))}')
+        fields = {}
+        if 'radii' in raw:
+            radii = raw['radii']
+            if not (isinstance(radii, (list, tuple)) and len(radii) == 2
+                    and all(_number(r, 0, 3, open_low=True) for r in radii)):
+                raise ValueError(f'{name}.radii needs [horizontal, vertical] in lip widths, '
+                                 'each greater than 0 and up to 3')
+            fields['radii'] = (float(radii[0]), float(radii[1]))
+        if 'center_y' in raw:
+            if not _number(raw['center_y'], -1, 1):
+                raise ValueError(f'{name}.center_y must be between -1 and 1 lip widths')
+            fields['center_y'] = float(raw['center_y'])
+        for key in ('max_tone', 'max_residual'):
+            if key in raw:
+                if not _number(raw[key], 0, 255, open_low=True):
+                    raise ValueError(f'{name}.{key} must be greater than 0 and up to 255')
+                fields[key] = float(raw[key])
+        result[speaker] = FrameFit(**fields)
+    return result
+
+
 @dataclass
 class MouthFrames:
     # Like Mouth.box, this box is relative to the alpha-trimmed portrait.
     box: tuple[int, int, int, int]
     patches: list[Image.Image]
     scores: list[RingScores]
+    fit: FrameFit = FrameFit()
 
     def pose(self, image, level):
         posed = image.copy()
@@ -122,11 +180,11 @@ def _signature(src):
     return src.size, src.mode, src.getexif().get(274, 1)
 
 
-def _frame_regions(image, point):
+def _frame_regions(image, point, fit=FrameFit()):
     x, y, width = point
     cx, cy, w = x * image.width, y * image.height, width * image.width
-    cy += FRAME_CENTER_Y * w
-    rx, ry = (factor * w for factor in FRAME_RADII)
+    cy += fit.center_y * w
+    rx, ry = (factor * w for factor in fit.radii)
 
     def clipped_box(scale):
         return (max(0, math.floor(cx-rx*scale)), max(0, math.floor(cy-ry*scale)),
@@ -203,8 +261,8 @@ def _tone_match(original, edited, lip_width, area, ring):
     return Image.fromarray(corrected), RingScores(float(tone), float(residual))
 
 
-def _read_mouth_frames(paths, signature, image, bounds, point, speaker):
-    outer, area, ring, box, mask = _frame_regions(image, point)
+def _read_mouth_frames(paths, signature, image, bounds, point, speaker, fit):
+    outer, area, ring, box, mask = _frame_regions(image, point, fit)
     reference = image.crop(outer)
     original = image.crop(box)
     local_box = (box[0]-outer[0], box[1]-outer[1], box[2]-outer[0], box[3]-outer[1])
@@ -224,12 +282,12 @@ def _read_mouth_frames(paths, signature, image, bounds, point, speaker):
             issues.append(problem('invalid_image', f'{label}: {exc}', **where))
             continue
         corrected, score = _tone_match(reference, frame.crop(outer), point[2]*image.width, area, ring)
-        for measure, value, limit in (('tone', score.tone, MAX_RING_TONE),
-                                      ('residual', score.residual, MAX_RING_RESIDUAL)):
+        for measure, value, limit in (('tone', score.tone, fit.max_tone),
+                                      ('residual', score.residual, fit.max_residual)):
             if value > limit:
                 issues.append(problem('mouth_frame_misaligned',
                     f'{label}: ring {measure} {value:.3f} exceeds {limit:g}',
-                    measure=measure, value=value, **where))
+                    measure=measure, value=value, limit=limit, **where))
         patch = Image.composite(corrected.crop(local_box), original.convert('RGB'), mask)
         patch.putalpha(original.getchannel('A'))
         patches.append(patch)
@@ -237,10 +295,10 @@ def _read_mouth_frames(paths, signature, image, bounds, point, speaker):
     if issues:
         raise Problems(issues)
     l, t, r, b = box
-    return MouthFrames((l-bounds[0], t-bounds[1], r-bounds[0], b-bounds[1]), patches, scores)
+    return MouthFrames((l-bounds[0], t-bounds[1], r-bounds[0], b-bounds[1]), patches, scores, fit)
 
 
-def read_portrait(path, point=None, speaker=None, frames=None):
+def read_portrait(path, point=None, speaker=None, frames=None, fit=None):
     try:
         with Image.open(path) as src:
             signature = _signature(src)
@@ -254,7 +312,7 @@ def read_portrait(path, point=None, speaker=None, frames=None):
     if frames is not None:
         if mouth is None:
             raise ValueError(f'mouth_frames.{speaker} requires mouth_motion.{speaker}')
-        mouth = _read_mouth_frames(frames, signature, image, bounds, point, speaker)
+        mouth = _read_mouth_frames(frames, signature, image, bounds, point, speaker, fit or FrameFit())
     return image, bounds, mouth
 
 

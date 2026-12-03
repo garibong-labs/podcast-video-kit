@@ -6,7 +6,7 @@ from math import ceil
 from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageFont, ImageOps
 
 from . import shot_layout as layout
-from .mouth import POSE_COUNT, mouth_level, read_portrait
+from .mouth import POSE_COUNT, mouth_level, parse_mouth_frame_fit, read_portrait
 from .problems import Problems, problem
 from .script_captions import merge_short_cues
 from .render import _ACCENT, _SILENCE_RMS, _Timeline, _gradient
@@ -27,6 +27,36 @@ def oriented(path):
         return ImageOps.exif_transpose(src).convert('RGBA')
 
 
+def visible_box(size):
+    """Source rectangle that the centred full-frame cover fit keeps."""
+    width, height = size
+    scale = max(layout.SIZE[0]/width, layout.SIZE[1]/height)
+    w, h = layout.SIZE[0]/scale, layout.SIZE[1]/scale
+    return (width-w)/2, (height-h)/2, (width+w)/2, (height+h)/2
+
+
+def _view_problems(speaker, image, bounds, face, mouth):
+    """Reject portraits whose face or mouth the full-frame hosts view would crop away."""
+    if image.width <= image.height:
+        return [problem('portrait_not_landscape',
+                        f'Portrait {speaker}: {image.width} x {image.height} is not landscape. '
+                        'The full-frame hosts view fills 16:9 and crops the rest', voice=speaker)]
+    left, top, right, bottom = visible_box(image.size)
+    issues = []
+    x, y = face[0]*image.width, face[1]*image.height
+    if not (left <= x <= right and top <= y <= bottom):
+        issues.append(problem('host_outside_view', f'Portrait {speaker}: the face circle centre is outside '
+                              'the centred 16:9 area shown in the full-frame hosts view', voice=speaker, part='face'))
+    if mouth is not None:
+        l, t, r, b = (mouth.box[0]+bounds[0], mouth.box[1]+bounds[1], mouth.box[2]+bounds[0], mouth.box[3]+bounds[1])
+        # The cover fit rounds its crop to whole pixels.
+        if l < left-1 or t < top-1 or r > right+1 or b > bottom+1:
+            issues.append(problem('host_outside_view', f'Portrait {speaker}: the mouth area is outside '
+                                  'the centred 16:9 area shown in the full-frame hosts view',
+                                  voice=speaker, part='mouth'))
+    return issues
+
+
 def _cover_mouth_box(image, bounds, mouth):
     """Visible part of the source mouth box after the centered full-frame cover fit."""
     w, h = layout.SIZE
@@ -41,22 +71,25 @@ def _cover_mouth_box(image, bounds, mouth):
     return None
 
 
-def _inspection_row(speaker, samples, scores):
+def _inspection_row(speaker, samples, scores, fit):
     font = ImageFont.load_default()
     labels = [f'{i}   tone {s.tone:.2f}   residual {s.residual:.2f}' for i, s in enumerate(scores)]
+    settings = fit.describe()
     width = 12 + max([ceil(font.getlength(label)) for label in labels]
                      + [img.width for img in samples if img is not None])
     height = max((img.height for img in samples if img is not None), default=20)
-    row = Image.new('RGB', (width*POSE_COUNT+24, height+64), '#262322')
+    row = Image.new('RGB', (max(width*POSE_COUNT, ceil(font.getlength(settings)))+24, height+82), '#262322')
     draw = ImageDraw.Draw(row)
     draw.text((12, 6), f'Voice {speaker}   |   mouth at full hosts-view scale', fill='white')
+    # The effective ellipse and limits, so an override is visible to the person approving the frames.
+    draw.text((12, 24), settings, fill='white', font=font)
     for index, (sample, label) in enumerate(zip(samples, labels)):
         x = 12+index*width
         if sample is None:
-            draw.text((x, 30), 'Outside view', fill='white')
+            draw.text((x, 48), 'Outside view', fill='white')
         else:
-            row.paste(sample, (x, 28))
-        draw.text((x, height+34), label, fill='white', font=font)
+            row.paste(sample, (x, 46))
+        draw.text((x, height+52), label, fill='white', font=font)
     return row
 
 
@@ -77,11 +110,12 @@ class Hosts:
         ImageDraw.Draw(self.mask).ellipse((0, 0, d-1, d-1), fill=255)
         check = Image.new('RGB', (2*d+80, 2*(d+50)), '#262322')
         frame_rows = []
+        fits = parse_mouth_frame_fit(cfg['mouth_frame_fit']) if 'mouth_frame_fit' in cfg else {}
         for slot, speaker in enumerate(self.order):
             try:
                 row = self.prepare(speaker, getattr(args, 'portrait_'+speaker.lower()),
                                    cfg['hosts']['face'][speaker], cfg.get('mouth_motion', {}).get(speaker),
-                                   cfg.get('mouth_frames', {}).get(speaker), check, slot)
+                                   cfg.get('mouth_frames', {}).get(speaker), fits.get(speaker), check, slot)
                 if row is not None:
                     frame_rows.append(row)
             except Problems as exc:
@@ -104,9 +138,11 @@ class Hosts:
             self.background = ImageEnhance.Brightness(
                 source.filter(ImageFilter.GaussianBlur(layout.BLUR))).enhance(layout.BRIGHTNESS)
 
-    def prepare(self, speaker, path, face, motion, frames, check, slot):
-        image, bounds, mouth = read_portrait(path, motion, speaker, frames)
+    def prepare(self, speaker, path, face, motion, frames, fit, check, slot):
+        image, bounds, mouth = read_portrait(path, motion, speaker, frames, fit)
         box = face_box(image, face)
+        if self.studio is None and (view_issues := _view_problems(speaker, image, bounds, face, mouth)):
+            raise Problems(view_issues)
         sample_box = _cover_mouth_box(image, bounds, mouth) if frames else None
         samples = []
         cropped = image.crop(bounds)
@@ -139,13 +175,16 @@ class Hosts:
             l, t, r, b = mouth.box
             draw.rectangle((bounds[0]+l, bounds[1]+t, bounds[0]+r, bounds[1]+b),
                            outline='#ffdf57', width=weight)
+        if self.studio is None:
+            # The part of the portrait that the full-frame hosts view shows.
+            draw.rectangle(visible_box(image.size), outline='white', width=weight)
         original = ImageOps.contain(image, (d, d))
         y = slot*(d+50)+28
         check.paste(original, (12+(d-original.width)//2, y+(d-original.height)//2), original)
         check.paste(circles[0], (d+46, y), self.mask)
         ImageDraw.Draw(check).text((12, y-20), f'Voice {speaker}   |   landmarks and screen crop', fill='white')
         if frames:
-            return _inspection_row(speaker, samples, mouth.scores)
+            return _inspection_row(speaker, samples, mouth.scores, mouth.fit)
 
     def draw(self, material, active, level, recent=None):
         if material is None:
@@ -237,7 +276,8 @@ class ShotRenderer:
         self.turns = _Timeline.build('turns', timed_turns)
         self.speaking = _Timeline.build('turns', speaking_intervals(timed_turns, unmatched))
         self.cues = _Timeline.build('cues', cues)
-        invalid_hosts = any(p['code'] != 'unknown_key' and p.get('field') in ('hosts', 'mouth_motion', 'mouth_frames')
+        invalid_hosts = any(p['code'] != 'unknown_key'
+                            and p.get('field') in ('hosts', 'mouth_motion', 'mouth_frames', 'mouth_frame_fit')
                             for p in issues)
         self.hosts = None if invalid_hosts else Hosts(args, cfg, issues)
         self.material = layout.Material(font, args.code_font, cfg, outputs)
