@@ -29,7 +29,8 @@ runs:
         mkdir -p "$archives"
         packages=(ffmpeg fonts-dejavu-core fonts-noto-cjk)
         install=(apt-get -o "Dir::Cache::Archives=$archives" -o APT::Keep-Downloaded-Packages=true install -y)
-        sudo apt-get update --error-on=any
+        # Only package indexes are needed to resolve the current versions.
+        sudo apt-get -o Acquire::Languages=none update --error-on=any
         for attempt in 1 2 3; do
           echo "Downloading apt packages (attempt $attempt of 3)"
           if sudo timeout --kill-after=5s 2m "${install[@]}" --download-only "${packages[@]}"; then
@@ -40,7 +41,8 @@ runs:
             exit 1
           fi
         done
-        sudo "${install[@]}" --no-download "${packages[@]}"
+        # This disposable VM can skip dpkg's crash-durability writes before renames.
+        sudo "${install[@]}" -o Dpkg::Options::=--force-unsafe-io --no-download "${packages[@]}"
         sudo chown -R "$(id -u):$(id -g)" "$archives"
     - if: runner.os == 'macOS'
       shell: bash
