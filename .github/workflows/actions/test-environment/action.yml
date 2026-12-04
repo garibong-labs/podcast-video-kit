@@ -29,15 +29,16 @@ runs:
         mkdir -p "$archives"
         packages=(ffmpeg fonts-dejavu-core fonts-noto-cjk)
         install=(apt-get -o "Dir::Cache::Archives=$archives" -o APT::Keep-Downloaded-Packages=true install -y)
-        # Only package indexes are needed to resolve the current versions.
-        sudo apt-get -o Acquire::Languages=none update --error-on=any
         for attempt in 1 2 3; do
-          echo "Downloading apt packages (attempt $attempt of 3)"
-          if sudo timeout --kill-after=5s 2m "${install[@]}" --download-only "${packages[@]}"; then
+          echo "Refreshing the apt index and downloading packages (attempt $attempt of 3)"
+          if sudo timeout --kill-after=5s 1m bash -ec '
+            apt-get -o Acquire::Languages=none update --error-on=any
+            exec "$@"
+          ' bash "${install[@]}" --download-only "${packages[@]}"; then
             break
           fi
           if (( attempt == 3 )); then
-            echo "::error::Could not download FFmpeg and fonts after three attempts."
+            echo "::error::Could not refresh the apt index and download FFmpeg and fonts after three attempts."
             exit 1
           fi
         done
