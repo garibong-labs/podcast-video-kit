@@ -10,11 +10,38 @@ runs:
     - uses: actions/setup-python@v7
       with:
         python-version: ${{ inputs.python-version }}
-    - if: runner.os == 'Linux'
+    - name: Identify the Ubuntu runner image
+      if: runner.os == 'Linux'
+      id: image
+      shell: bash
+      run: echo "os=${ImageOS:?}" >> "$GITHUB_OUTPUT"
+    - name: Cache apt archives
+      if: runner.os == 'Linux'
+      uses: actions/cache@v6
+      with:
+        path: /var/tmp/pvk-apt-archives/*.deb
+        key: apt-${{ steps.image.outputs.os }}-${{ runner.arch }}-${{ hashFiles('.github/workflows/actions/test-environment/action.yml') }}
+    - name: Download and install FFmpeg and fonts
+      if: runner.os == 'Linux'
       shell: bash
       run: |
-        sudo apt-get update
-        sudo apt-get install -y ffmpeg fonts-dejavu-core fonts-noto-cjk
+        archives=/var/tmp/pvk-apt-archives
+        mkdir -p "$archives"
+        packages=(ffmpeg fonts-dejavu-core fonts-noto-cjk)
+        install=(apt-get -o "Dir::Cache::Archives=$archives" -o APT::Keep-Downloaded-Packages=true install -y)
+        sudo apt-get update --error-on=any
+        for attempt in 1 2 3; do
+          echo "Downloading apt packages (attempt $attempt of 3)"
+          if sudo timeout --kill-after=5s 2m "${install[@]}" --download-only "${packages[@]}"; then
+            break
+          fi
+          if (( attempt == 3 )); then
+            echo "::error::Could not download FFmpeg and fonts after three attempts."
+            exit 1
+          fi
+        done
+        sudo "${install[@]}" --no-download "${packages[@]}"
+        sudo chown -R "$(id -u):$(id -g)" "$archives"
     - if: runner.os == 'macOS'
       shell: bash
       env:
