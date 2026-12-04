@@ -22,6 +22,8 @@ episode-problems-*/
 *.jpg
 *.jpeg
 *.png
+# Exception: README images rendered only from invented inputs
+!docs/images/*.png
 *.webp
 *.blend
 *.npy
