@@ -33,6 +33,8 @@ gh workflow run full.yml --ref <branch>
 
 Run it again after any further commits. Full checks also runs every Tuesday at 03:23 UTC and automatically on PRs that change `.github/workflows/**` or `pyproject.toml`. Neither workflow runs on push.
 
+Ubuntu jobs refresh the apt index on every run and reuse downloaded packages from the cache. A cache saved by a PR is visible only to that PR, while a weekly or manual **Full checks** run on `main` fills the cache shared by all PRs.
+
 The full suite runs Ruff, tests the source and CLI on Ubuntu (Python 3.11 and 3.14) and macOS (Python 3.14), and repeats the installed-wheel and minimum-dependency checks. It also installs the sdist in a clean virtual environment and runs its CLI. Every test job fails on any skip. The final `ci-ok` job succeeds only when lint, the entire test matrix, installed-package checks, and minimum-version checks all pass.
 
 ## Historical initial-import validation
