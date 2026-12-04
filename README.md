@@ -10,19 +10,19 @@ The CLI is built to be driven by an AI agent such as Claude or Codex, or by a pe
 
 ## What goes on screen
 
-When no shot applies, the current speaker fills the frame. A shot replaces that with a material card above two small host circles and the subtitle.
+These screens belong to shots mode, which an episode enters when it has a `shots` list. When no shot applies, the current speaker fills the frame, or a studio image does if the show sets `studio_wide`. A shot replaces that with a material card above two small host circles and the subtitle. An episode without `shots` uses the simpler studio layout of the quick start below, with wide two-host views and speaker close-ups.
 
 | Family | Visual types | What it shows |
 |---|---|---|
-| Hosts | `hosts` | The speaking host's portrait, full frame |
+| Hosts | `hosts` | The speaking host's portrait, full frame (or the studio image) |
 | Text cards | `chapter`, `question`, `definition`, `bullets`, `table` | Section titles, prompts, terms, lists and comparisons, revealed step by step |
 | Code panels | `code`, `code_compare` | Source in any language, with line highlights, token underlines and same/different marks |
 | Values | `values`, `trace`, `chain` | Input data, a Python snippet's computed output, or intermediate values the hosts say aloud |
 
-Each shot starts at a phrase from the script rather than a timestamp. The CLI aligns the recording to the script and turns phrases into times. Two rules keep the screen honest:
+Each shot starts at a phrase from the script rather than a timestamp. The CLI aligns the recording to the script and turns phrases into times. Two checks keep values honest:
 
-- **Computed values are never typed by hand.** A `trace` runs its snippet on the script's input data, and the card shows the result.
-- **Spoken values are checked.** Every value in a `chain` must appear in the spoken text of the shot's turns, or the run stops with `not_in_script`.
+- **Trace results are computed.** A `trace` runs its snippet on the script's input data, and the card shows the result.
+- **Chain values are checked against the script.** The operator types a `chain`'s values, and each one must appear in the spoken text of the shot's turns, or the run stops with `not_in_script`. The CLI does not run a chain's snippet or check its optional input row, so the operator checks those.
 
 ## How it works
 

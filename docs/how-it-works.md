@@ -61,11 +61,11 @@ flowchart LR
 | The CLI guarantees (deterministic, tested) | The operator decides (and the CLI checks) |
 |---|---|
 | Parse the script, align words, turn phrases into times | Write `shots`, `snippets` and `data` for each episode |
-| Run snippets and compute every displayed result | Choose which phrase brings in which visual |
+| Run trace snippets and show their computed results | Choose which phrase brings in which visual |
 | Lay out cards, code, values, hosts and subtitles | Measure face circles and mouth positions once per show |
-| Reject unknown keys, bad anchors, unspoken values, overflow, occlusion, long subtitles | Read the problem list and check images, then fix its own config |
+| Reject unknown keys, bad anchors, chain values not in the spoken script, overflow, occlusion, long subtitles | Read the problem list and check images, then fix its own config |
 | Write review outputs: turn list, plan, storyboard, host check | Decide when a storyboard or preview is ready to show a person |
-| Encode, keep the full recording intact, verify the video | Keep every on-screen word grounded in the spoken script |
+| Encode, keep the full recording intact in the full render, verify the video | Keep every on-screen word grounded in the spoken script, and check that a chain's input row and code agree with its values |
 
 ## Workflow
 
@@ -119,3 +119,7 @@ sequenceDiagram
 | Storyboard | `"storyboard": true`, optional `"preview_turns": [first, last]` | `storyboard.png`, `state-*.png`, `hosts-check.png` |
 | Preview | `"preview_turns": [first, last]` or `"preview": seconds` | `preview.mp4`, `verification.json` |
 | Full | none of the above | `episode.mp4`, `captions.srt`, `verification.json` |
+
+A storyboard needs a `shots` key and face circles for both voices in `hosts.face`. For the first host check, an empty `"shots": []` is enough.
+
+A preview cuts the selected stretch out of the recording, and its `verification.json` compares the video with that excerpt only. Only the full render's verification shows that the whole recording made it into the video.
